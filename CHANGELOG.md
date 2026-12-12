@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased
+- Guard rule `merge-hold` (CRITICAL, no token): a seat cannot merge a pull request, or push to
+  main or master, in a repository listed in `$CADUCEUS_HOME/merge-hold.txt` (one owner/repo per
+  line). Covers `gh pr merge` (and `--auto`), REST merges through `gh api`, curl or a script,
+  and GraphQL merge mutations (blocked everywhere: a node id does not name its repository).
+  Applies to the operator profile's `--only third-party` hook too. No file, no hold.
 - `cad exec run --live` exits 1 when the transport cannot run (the hermes binary is not
   found, or every selected item fails at the transport): item lines still print, then one
   `FAILED:` line on stderr names the cause. Empty queue, dry run and mixed outcomes exit 0.

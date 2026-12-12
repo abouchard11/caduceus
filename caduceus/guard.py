@@ -13,6 +13,10 @@ Third-party repositories (CRITICAL, not a pattern): a push, or a GitHub write
 through `gh` or the REST API, aimed at a repository the operator does not own
 is blocked. See `third_party_violation`.
 
+Merge hold (CRITICAL, not a pattern): merging a pull request, or pushing to
+the default branch, in a repository listed in $CADUCEUS_HOME/merge-hold.txt
+is blocked. See `merge_hold_violation`.
+
 Two-person rule: `cad approve grant -- <command>` writes a short-TTL token
 bound to the normalized command hash. The second "person" should be a human
 or a DIFFERENT model family seat (FINISHER reviews FORGE's request).
@@ -111,6 +115,8 @@ def evaluate(cmd: str, cwd: Optional[str] = None) -> Optional[Rule]:
     if best is None or best.severity != "CRITICAL":
         if third_party_violation(cmd, cwd):
             best = THIRD_PARTY
+        elif merge_hold_violation(cmd, cwd):
+            best = MERGE_HOLD
     return best
 
 
@@ -342,6 +348,196 @@ def third_party_violation(cmd: str, cwd: Optional[str] = None) -> bool:
         return False
 
 
+# ------------------------------------------------------------- merge hold
+#
+# Alex, 2026-12-12: stop Hermes from merging pull requests in a repository of
+# his. A seat had merged a release that another agent was set to merge the same
+# morning; who merges there is decided outside Hermes.
+#
+# The repositories are listed on this machine, in $CADUCEUS_HOME/merge-hold.txt
+# (one owner/repo per line, # starts a comment). No file, no hold.
+#
+# What is blocked, for a held repository: `gh pr merge` (including --auto), a
+# REST merge (PUT .../pulls/<n>/merge, POST .../merges) through `gh api`, curl
+# or a script, and a `git push` that updates main or master. A GraphQL merge or
+# auto-merge mutation is blocked whatever the repository, because a node id
+# does not say which repository it belongs to. Reading is never blocked, and
+# neither is opening, editing, commenting on or marking a pull request ready.
+#
+# Not covered: a script that builds the merge URL on one line and sends it on
+# another, and anything done in a browser. Like the third-party rule, this stops
+# an agent that means well, not one that is trying to get around it.
+
+MERGE_HOLD = _r("CRITICAL", "merge-hold", r"(?!)",
+                "it merges into a repository on the merge-hold list")
+
+MERGE_HOLD_REASON = (
+    "[caduceus-guard] BLOCKED (merge-hold): this command merges a pull request, or "
+    "pushes to the default branch, in a repository on Alex's merge-hold list (a GraphQL "
+    "merge is blocked everywhere, because the guard cannot see its repository). Hermes "
+    "does not merge there; who merges is decided outside Hermes. Do not look for another "
+    "route. Leave the pull request open and ready, say in your task or reply that it is "
+    "ready to merge, with the head commit, and stop.")
+
+_DEFAULT_BRANCHES = ("main", "master")
+_CMD_START = (r"(?:^|\$\(|`|\b(?:ba|z)?sh\s+-l?c\s+['\"]|\beval\s+['\"]?"
+              r"|\b(?:xargs|env|command|exec|nohup|time|sudo)\s+(?:-\S+\s+)*)")
+_ENV_ASSIGN = r"(?:[A-Za-z_]\w*=(?:'[^']*'|\"[^\"]*\"|\S+)\s+)*"
+_GH_PR_MERGE = re.compile(_CMD_START + r"\s*" + _ENV_ASSIGN + r"(?:\S*/)?gh\s+pr\s+merge\b")
+_GH_PR_MERGE_ARGV = re.compile(r"""['"](?:\S*/)?gh['"]\s*,\s*['"]pr['"]\s*,\s*['"]merge['"]""")
+_REST_MERGE = re.compile(
+    r"repos/(?P<owner>[\w.{}:-]+)/(?P<repo>[\w.{}:-]+)/(?:pulls/[^/\s'\"]+/merge|merges)(?![\w/-])")
+_GQL_MERGE = re.compile(r"\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch)\b")
+_PUSH_ALL = {"--all", "--mirror", "--branches"}
+
+
+def merge_hold_repos() -> set:
+    """owner/repo slugs, lowercased, from $CADUCEUS_HOME/merge-hold.txt."""
+    try:
+        text = config.merge_hold_path().read_text()
+    except OSError:
+        return set()
+    out = set()
+    for line in text.splitlines():
+        slug = line.split("#", 1)[0].strip().lower()
+        if re.fullmatch(r"[\w.-]+/[\w.-]+", slug):
+            out.add(slug.removesuffix(".git"))
+    return out
+
+
+def _slug(owner: str, repo: str) -> str:
+    return f"{owner}/{repo}".lower().removesuffix(".git")
+
+
+def _placeholder(owner: str, repo: str) -> bool:
+    return bool(re.search(r"[{:]", owner + repo))
+
+
+def _mentions_held(seg: str, holds: set) -> bool:
+    return any(re.search(r"(?<![\w.-])" + re.escape(h) + r"(?![\w-])", seg, re.I) for h in holds)
+
+
+def _clone_is_held(directory: Optional[str], holds: set) -> bool:
+    return any(_slug(o, r) in holds for o, r in _remotes(directory).values())
+
+
+def _target_is_held(seg: str, cur: Optional[str], holds: set, api=None) -> bool:
+    """A repository named on the command wins; then a held repository written
+    anywhere in it (a script's argv); then the clone the command runs in."""
+    named = _REPO_FLAG.search(seg)
+    if named:
+        return _slug(named.group("owner"), named.group("repo")) in holds
+    if api is not None and not _placeholder(api.group("owner"), api.group("repo")):
+        return _slug(api.group("owner"), api.group("repo")) in holds
+    url = _GITHUB_URL.search(seg)
+    if url:
+        return _slug(url.group("owner"), url.group("repo")) in holds
+    return _mentions_held(seg, holds) or _clone_is_held(cur, holds)
+
+
+def _is_write_call(seg: str) -> bool:
+    if _READ_METHOD.search(seg):
+        return False
+    if _WRITE_METHOD.search(seg):
+        return True
+    if _GH_API.search(seg):
+        return bool(_GH_FIELD.search(seg))
+    if re.search(r"\bcurl\b", seg):
+        return bool(_CURL_BODY.search(seg))
+    return bool(re.search(r"\b(?:put|post)\b", seg, re.I))     # requests.put(...) in a script
+
+
+def _current_branch(directory: Optional[str]) -> Optional[str]:
+    if not directory or not os.path.isdir(directory):
+        return None
+    try:
+        res = subprocess.run(["git", "-C", directory, "symbolic-ref", "--short", "-q", "HEAD"],
+                             capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    return res.stdout.strip() or None
+
+
+def _push_hits_held(seg: str, cur: Optional[str], holds: set) -> bool:
+    m = _GIT_PUSH.search(seg)
+    if not m:
+        return False
+    c = _GIT_C.search(m.group("pre"))
+    directory = _path(cur, c.group("path")) if c else cur
+    try:
+        tokens = shlex.split(m.group("post"))
+    except ValueError:
+        tokens = m.group("post").split()
+    positional, flags, skip = [], set(), False
+    for tok in tokens:
+        if skip:
+            skip = False
+        elif tok in _PUSH_VALUE_FLAGS:
+            skip = True
+        elif tok.startswith("-"):
+            flags.add(tok.split("=", 1)[0])
+        else:
+            positional.append(tok)
+    remotes = _remotes(directory)
+    target = positional[0] if positional else None
+    url = _GITHUB_URL.search(target) if target else None
+    if url:
+        slug = _slug(url.group("owner"), url.group("repo"))
+    elif target is not None:
+        if target not in remotes:
+            return False
+        slug = _slug(*remotes[target])
+    else:   # no remote named: git uses the branch's remote, origin when unset
+        name = "origin" if "origin" in remotes else (next(iter(remotes)) if len(remotes) == 1 else None)
+        if name is None:
+            return False
+        slug = _slug(*remotes[name])
+    if slug not in holds:
+        return False
+    if flags & _PUSH_ALL:
+        return True
+    refspecs = positional[1:]
+    if not refspecs:
+        if "--tags" in flags:
+            return False    # tags only
+        return _current_branch(directory) in _DEFAULT_BRANCHES
+    for spec in refspecs:
+        src, colon, dst = spec.lstrip("+").partition(":")
+        dst = dst if colon else src
+        if dst == "HEAD":
+            dst = _current_branch(directory) or ""
+        if dst.removeprefix("refs/heads/") in _DEFAULT_BRANCHES:
+            return True
+    return False
+
+
+def merge_hold_violation(cmd: str, cwd: Optional[str] = None) -> bool:
+    """True when `cmd` merges a pull request, or pushes to the default branch,
+    in a repository on the merge-hold list. Follows `cd` through the command."""
+    try:
+        holds = merge_hold_repos()
+        if not holds:
+            return False
+        if _GQL_MERGE.search(cmd) and re.search(r"graphql", cmd, re.I):
+            return True
+        start = cwd if cwd and os.path.isabs(cwd) else None
+        for seg, cur in _walk(cmd, start)[0]:
+            if _GH_PR_MERGE.search(seg) or _GH_PR_MERGE_ARGV.search(seg):
+                if _target_is_held(seg, cur, holds):
+                    return True
+            rest = _REST_MERGE.search(seg)
+            if rest and _is_write_call(seg) and _target_is_held(seg, cur, holds, api=rest):
+                return True
+            if _push_hits_held(seg, cur, holds):
+                return True
+        return False
+    except Exception as exc:    # a parsing bug must not take every seat's shell down
+        _log({"action": "error", "rule": "merge-hold", "error": repr(exc)[:200]})
+        return False
+
+
 # Where a session's terminal is. Hermes keeps the terminal's directory between
 # calls (`cd repo` in one call, a bare `git push` in the next) and holds it in
 # memory, where a hook cannot read it; the payload's `cwd` is the Hermes process
@@ -512,18 +708,21 @@ def _decide(payload: Dict, only: Optional[str], cwd: Optional[str]) -> Tuple[int
     exit 2 + {"decision":"block"} => Hermes blocks the tool call.
     exit 0 + None                 => allowed.
 
-    only="third-party" applies the third-party rule and nothing else: no
-    destructive-command rules, no budget. That is the hook for the operator's
-    own profile, which he drives unguarded by choice (see seatsetup).
+    only="third-party" applies the repository rules (third-party and merge
+    hold) and nothing else: no destructive-command rules, no budget. That is
+    the hook for the operator's own profile, which he drives unguarded by
+    choice (see seatsetup).
     """
     tool_input = payload.get("tool_input") or {}
     session = payload.get("session_id", "")
     if only == "third-party":
         for cmd in _extract_commands(tool_input):
-            if third_party_violation(cmd, cwd):
-                _log({"action": "block", "rule": THIRD_PARTY.name, "severity": "CRITICAL",
-                      "cmd": normalize_command(cmd)[:300], "session": session})
-                return 2, {"decision": "block", "reason": THIRD_PARTY_REASON}
+            for rule, reason, hit in ((THIRD_PARTY, THIRD_PARTY_REASON, third_party_violation),
+                                      (MERGE_HOLD, MERGE_HOLD_REASON, merge_hold_violation)):
+                if hit(cmd, cwd):
+                    _log({"action": "block", "rule": rule.name, "severity": "CRITICAL",
+                          "cmd": normalize_command(cmd)[:300], "session": session})
+                    return 2, {"decision": "block", "reason": reason}
         return 0, None
     verdicts = []
     for cmd in _extract_commands(tool_input):
@@ -581,6 +780,8 @@ def _decide(payload: Dict, only: Optional[str], cwd: Optional[str]) -> Tuple[int
               "cmd": normalize_command(cmd)[:300], "session": session})
         if rule is THIRD_PARTY:
             return 2, {"decision": "block", "reason": THIRD_PARTY_REASON}
+        if rule is MERGE_HOLD:
+            return 2, {"decision": "block", "reason": MERGE_HOLD_REASON}
         return 2, {"decision": "block", "reason":
                    f"[caduceus-guard] BLOCKED ({rule.name}): {rule.why}. "
                    f"No override exists for CRITICAL commands. Find another way."}

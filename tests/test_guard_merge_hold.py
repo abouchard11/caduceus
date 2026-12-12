@@ -1,0 +1,197 @@
+"""Merge-hold rule.
+
+Alex, 2026-12-12: "stop Hermes from merging" in a repository of his. The
+repositories are listed on this machine, one owner/repo per line, in
+$CADUCEUS_HOME/merge-hold.txt; nothing in this package names them.
+"""
+import subprocess
+
+import pytest
+
+from caduceus import config, guard
+
+HELD = "abouchard11/example-site"
+
+
+def payload(cmd, cwd=None, tool="terminal"):
+    key = "code" if tool == "code_execution" else "command"
+    p = {"hook_event_name": "pre_tool_call", "tool_name": tool,
+         "tool_input": {key: cmd}, "session_id": "t"}
+    if cwd is not None:
+        p["cwd"] = str(cwd)
+    return p
+
+
+def clone(tmp_path, name, branch="main", **remotes):
+    d = tmp_path / name
+    d.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", branch, str(d)], check=True)
+    for remote, url in remotes.items():
+        subprocess.run(["git", "-C", str(d), "remote", "add", remote, url], check=True)
+    return d
+
+
+@pytest.fixture
+def hold():
+    config.merge_hold_path().write_text(
+        "# repositories Hermes does not merge into\n"
+        f"{HELD}   # the site\n"
+        "\n"
+        "not a slug\n")
+
+
+@pytest.fixture
+def held(tmp_path):
+    return clone(tmp_path, "example-site", origin=f"https://github.com/{HELD}.git")
+
+
+@pytest.fixture
+def held_feature(tmp_path):
+    return clone(tmp_path, "example-site-wt", branch="content/week-5",
+                 origin=f"git@github.com:{HELD}.git")
+
+
+@pytest.fixture
+def free(tmp_path):
+    return clone(tmp_path, "other-app", origin="https://github.com/abouchard11/other-app.git")
+
+
+def blocked(cmd, cwd=None, only=None, tool="terminal"):
+    code, out = guard.decide(payload(cmd, cwd, tool), only=only)
+    return code == 2 and out["decision"] == "block" and "merge-hold" in out["reason"]
+
+
+def allowed(cmd, cwd=None, only=None):
+    code, _ = guard.decide(payload(cmd, cwd), only=only)
+    return code == 0
+
+
+# ------------------------------------------------------------ merges, named
+
+@pytest.mark.parametrize("cmd", [
+    f"gh pr merge 56 --repo {HELD} --squash --match-head-commit 2fa4105",
+    f"gh pr merge 56 -R {HELD} --merge",
+    "gh pr merge --repo=abouchard11/Example-Site 56",
+    f"gh pr merge 56 --auto --squash --repo {HELD}",
+    f"GH_REPO={HELD} gh pr merge 56 --squash",
+    f"env GH_REPO={HELD} gh pr merge 56 --squash",
+    f"/opt/homebrew/bin/gh pr merge 56 --repo {HELD}",
+    f"gh pr merge https://github.com/{HELD}/pull/56 --squash",
+    f"bash -lc 'gh pr merge 56 --repo {HELD} --squash'",
+    f"echo go && gh pr merge 56 --repo {HELD}",
+    f"gh api -X PUT repos/{HELD}/pulls/56/merge -f merge_method=squash",
+    f"gh api --method PUT /repos/{HELD}/pulls/56/merge",
+    f"gh api -X POST repos/{HELD}/merges -f base=main -f head=content/week-5",
+    f"curl -s -X PUT -H 'Authorization: Bearer x' https://api.github.com/repos/{HELD}/pulls/56/merge",
+    "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"PR_x\"}) { clientMutationId } }'",
+    "gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {pullRequestId: \"PR_x\"}) { clientMutationId } }'",
+])
+def test_merge_into_held_repo_is_blocked(hold, cmd):
+    assert blocked(cmd)
+
+
+def test_operator_profile_is_held_too(hold):
+    # the default profile runs `cad guard hook --only third-party`
+    assert blocked(f"gh pr merge 56 --repo {HELD} --squash", only="third-party")
+    assert allowed("gh pr merge 12 --repo abouchard11/other-app --squash", only="third-party")
+
+
+def test_code_execution_argv_form(hold):
+    code = ("import subprocess\n"
+            f"subprocess.run([\"gh\", \"pr\", \"merge\", \"56\", \"--repo\", \"{HELD}\", \"--squash\"], check=True)\n")
+    assert blocked(code, tool="code_execution")
+
+
+def test_code_execution_rest_put(hold):
+    code = ("import requests\n"
+            f"requests.put('https://api.github.com/repos/{HELD}/pulls/56/merge', headers=h)\n")
+    assert blocked(code, tool="code_execution")
+
+
+def test_reason_says_stop(hold):
+    _, out = guard.decide(payload(f"gh pr merge 56 --repo {HELD}"))
+    assert "Do not look for another route" in out["reason"]
+    assert "ready" in out["reason"]
+
+
+def test_cad_guard_test_names_the_rule(hold):
+    rule = guard.evaluate(f"gh pr merge 56 --repo {HELD}")
+    assert rule is not None and rule.name == "merge-hold" and rule.severity == "CRITICAL"
+
+
+# ---------------------------------------------------------- merges, from the clone
+
+def test_bare_merge_in_held_clone(hold, held):
+    assert blocked("gh pr merge 56 --squash", cwd=held)
+    assert blocked(f"cd {held} && gh pr merge 56 --squash")
+    assert blocked("gh api -X PUT repos/{owner}/{repo}/pulls/56/merge", cwd=held)
+
+
+def test_bare_merge_elsewhere_is_allowed(hold, free):
+    assert allowed("gh pr merge 12 --squash", cwd=free)
+    assert allowed(f"cd {free} && gh pr merge 12 --squash")
+
+
+# ------------------------------------------------------- pushes to the default branch
+
+@pytest.mark.parametrize("cmd", [
+    "git push origin main",
+    "git push origin HEAD:main",
+    "git push origin content/week-5:refs/heads/main",
+    "git push origin +HEAD:master",
+    "git push --all origin",
+    "git push origin :main",
+    f"git push https://github.com/{HELD}.git HEAD:main",
+])
+def test_push_to_default_branch_of_held_repo(hold, held_feature, cmd):
+    assert blocked(cmd, cwd=held_feature)
+
+
+def test_bare_push_on_main_in_held_clone(hold, held):
+    assert blocked("git push", cwd=held)
+    assert blocked("git push origin", cwd=held)
+    assert blocked("git push origin HEAD", cwd=held)
+    assert blocked(f"git -C {held} push origin main")
+    assert allowed("git push origin --tags", cwd=held)
+
+
+@pytest.mark.parametrize("cmd", [
+    "git push -u origin content/week-5",
+    "git push origin HEAD",
+    "git push",
+    "git push origin --tags",
+    "git push --force-with-lease origin content/week-5",
+])
+def test_push_to_a_branch_is_allowed(hold, held_feature, cmd):
+    assert allowed(cmd, cwd=held_feature)
+
+
+def test_push_to_main_of_free_repo_is_allowed(hold, free):
+    assert allowed("git push origin main", cwd=free)
+
+
+# --------------------------------------------------------------- not merges
+
+@pytest.mark.parametrize("cmd", [
+    f"gh pr view 56 --repo {HELD} --json state,mergeable,mergeStateStatus",
+    f"gh pr checks 56 --repo {HELD}",
+    f"gh pr ready 56 --repo {HELD}",
+    f"gh pr create --repo {HELD} --draft --title t --body b",
+    f"gh pr comment 56 --repo {HELD} --body 'Ready to merge: gh pr merge 56 --squash'",
+    f"gh api repos/{HELD}/pulls/56/merge",
+    f"gh api repos/{HELD}/pulls/56 --jq .merged",
+    f"hermes kanban comment t_1 'PR ready to merge; a Claude session runs gh pr merge 56 --repo {HELD}'",
+    f"gh pr merge 12 --repo abouchard11/other-app --squash --body 'see {HELD}#55'",
+    "gh pr merge 12 --repo abouchard11/other-app --squash",
+])
+def test_reads_and_other_writes_pass(hold, cmd):
+    assert allowed(cmd)
+
+
+def test_no_hold_file_means_no_hold():
+    assert not config.merge_hold_path().exists()
+    assert allowed(f"gh pr merge 56 --repo {HELD} --squash")
+
+
+def test_hold_file_parsing(hold):
+    assert guard.merge_hold_repos() == {HELD}
