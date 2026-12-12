@@ -195,3 +195,81 @@ def test_no_hold_file_means_no_hold():
 
 def test_hold_file_parsing(hold):
     assert guard.merge_hold_repos() == {HELD}
+
+
+# ------------------------------------------- review findings (2026-12-12, first pass)
+
+def git(d, *args):
+    subprocess.run(["git", "-C", str(d), *args], check=True)
+
+
+@pytest.mark.parametrize("cmd", [
+    f"GH_REPO=abouchard11/other-app gh api -X PUT repos/{HELD}/pulls/56/merge",
+    f"gh pr --repo {HELD} merge 56 --squash",
+    f"gh pr -R {HELD} merge 56",
+    "gh api graphql -f query='mutation { enqueuePullRequest(input: {pullRequestId: \"PR_x\"}) { clientMutationId } }'",
+])
+def test_review_forms_blocked(hold, cmd):
+    assert blocked(cmd)
+
+
+def test_graphql_python_blocked(hold):
+    code = ("import requests\n"
+            "q = 'mutation { mergePullRequest(input: {pullRequestId: \"PR_x\"}) { clientMutationId } }'\n"
+            "requests.post('https://api.github.com/graphql', json={'query': q})\n")
+    assert blocked(code, tool="code_execution")
+
+
+def test_comment_naming_graphql_mutation_passes(hold):
+    assert allowed(f"gh pr comment 56 --repo {HELD} --body 'GraphQL mergePullRequest is blocked by the guard'")
+
+
+def test_push_url_of_remote_counts(hold, tmp_path):
+    d = clone(tmp_path, "mirror", origin="https://github.com/abouchard11/other-app.git")
+    git(d, "remote", "set-url", "--push", "origin", f"https://github.com/{HELD}.git")
+    assert blocked("git push origin main", cwd=d)
+
+
+def test_bare_push_uses_configured_push_remote(hold, tmp_path):
+    d = clone(tmp_path, "two-remotes", origin="https://github.com/abouchard11/other-app.git",
+              site=f"https://github.com/{HELD}.git")
+    git(d, "config", "remote.pushDefault", "site")
+    assert blocked("git push", cwd=d)
+
+
+def test_feature_branch_whose_upstream_is_main(hold, held_feature):
+    git(held_feature, "config", "push.default", "upstream")
+    git(held_feature, "config", "branch.content/week-5.remote", "origin")
+    git(held_feature, "config", "branch.content/week-5.merge", "refs/heads/main")
+    assert blocked("git push", cwd=held_feature)
+    assert blocked("git push origin", cwd=held_feature)
+    assert allowed("git push -u origin content/week-5", cwd=held_feature)
+
+
+def test_configured_push_refspec_to_main(hold, held_feature):
+    git(held_feature, "config", "remote.origin.push", "HEAD:refs/heads/main")
+    assert blocked("git push origin", cwd=held_feature)
+
+
+@pytest.mark.parametrize("cmd", [
+    "git push origin :",
+    "git push origin 'refs/heads/*:refs/heads/*'",
+    "git push origin '+refs/heads/*:refs/heads/*'",
+])
+def test_matching_and_wildcard_refspecs(hold, held_feature, cmd):
+    assert blocked(cmd, cwd=held_feature)
+
+
+@pytest.mark.parametrize("cmd", [
+    "git push origin 'refs/heads/content/*:refs/heads/content/*'",
+    "git push --dry-run origin main",
+    "git push -n origin HEAD:main",
+])
+def test_scoped_wildcard_and_dry_run_pass(hold, held_feature, cmd):
+    assert allowed(cmd, cwd=held_feature)
+
+
+def test_unreadable_list_holds_everything():
+    config.merge_hold_path().mkdir()        # exists, cannot be read as a file
+    assert blocked("gh pr merge 12 --repo abouchard11/other-app --squash")
+    assert allowed("gh pr view 12 --repo abouchard11/other-app")

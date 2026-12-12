@@ -94,13 +94,18 @@ A second rule is not a pattern either. **Merge hold** (CRITICAL, added
 2026-12-12 on the operator's word): in a repository listed in
 `$CADUCEUS_HOME/merge-hold.txt`, one `owner/repo` per line, a seat cannot merge
 a pull request or push to `main` or `master`. That covers `gh pr merge` (with
-`--auto` too), REST merges through `gh api`, curl or a script, and GraphQL merge
-and auto-merge mutations, which are blocked in every repository because a node
-id does not say which repository it belongs to. The target is found the same way
-as above, plus a held repository written anywhere in a script's argv. Opening,
-editing, commenting on and marking a pull request ready all pass. The list lives
-on the machine, not in this package; no file means no hold. Not covered: a script
-that builds the merge URL on one line and sends it on another, and a browser.
+`--auto` too), REST merges through `gh api`, curl or a script, and GraphQL merge,
+auto-merge and merge-queue mutations, which are blocked in every repository
+because a node id does not say which repository it belongs to. A push counts when
+its refspec, a matching or wildcard refspec, `--all`, or the clone's own config
+(`remote.<r>.push`, the branch's upstream) would update the default branch; a dry
+run passes. The target is found the same way as above, except that a literal REST
+endpoint wins over `GH_REPO`, plus a held repository written anywhere in a
+script's argv. Opening, editing, commenting on and marking a pull request ready
+all pass. The list lives on the machine, not in this package; no file means no
+hold, and a file that cannot be read holds every repository. Not covered: a
+script that builds the merge URL on one line and sends it on another, a GraphQL
+query read from a file, and a browser.
 
 The operator's own profile runs no destructive-command guard, by his choice
 (`seatsetup.install_guard_hook`). It runs these two repository rules alone:
