@@ -64,6 +64,11 @@ def guard_log_path() -> Path:
     return caduceus_home() / "guard.log.jsonl"
 
 
+def merge_hold_path() -> Path:
+    """Repositories Hermes does not merge into: one owner/repo per line, # comments."""
+    return caduceus_home() / "merge-hold.txt"
+
+
 def env_file() -> Path:
     return caduceus_home() / "env"
 
