@@ -101,7 +101,10 @@ its refspec, a matching or wildcard refspec, `--all`, a mirror remote, or the
 clone's own config would update the default branch: the remote is picked the way
 git picks it and judged by its push URL, the destination by `remote.<r>.push` or
 `push.default`. A dry run passes, and so does quoted text in a command that only
-carries text (a comment, a commit message, `echo`). The target is found the same way as above, except that a literal REST
+carries text (a comment, a commit message, `echo`), unless that text runs
+something or the line can feed it to a shell (a pipe, here-string, heredoc or
+process substitution). The rule is for an agent that means well, not a
+defence against deliberate evasion. The target is found the same way as above, except that a literal REST
 endpoint wins over `GH_REPO`, plus a held repository written anywhere in a
 script's argv. Opening, editing, commenting on and marking a pull request ready
 all pass. The list lives on the machine, not in this package; no file means no

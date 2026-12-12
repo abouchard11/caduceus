@@ -371,10 +371,13 @@ def third_party_violation(cmd: str, cwd: Optional[str] = None) -> bool:
 # Reading is never blocked, and neither is opening, editing, commenting on or
 # marking a pull request ready, nor a dry-run push. Quoted text in a command
 # that only carries text (a comment, a commit message, echo) is prose, not a
-# command, unless it runs something ($(...), backticks) or the command line has
-# a pipe, in which case every quoted string is also checked as a command.
-# Escaped quotes are read the way the shell reads them. A list that exists but
-# cannot be read holds every repository.
+# command, unless it runs something ($(...), backticks) or the line can feed
+# text to a command (a pipe, here-string, heredoc or process substitution), in
+# which case every quoted string is also checked as a command, in every folder
+# the line visits, three levels deep (deeper is blocked). Escaped quotes and
+# $'...' are read the way bash reads them. A list that exists but cannot be
+# read holds every repository. The rule is for an agent that means well: it
+# catches the forms such an agent writes, not deliberate evasion.
 #
 # Not covered: a script that builds the merge URL on one line and sends it on
 # another, and anything done in a browser. Like the third-party rule, this stops
@@ -426,7 +429,8 @@ def _shell_scan(cmd: str) -> Tuple[str, bool, List[str]]:
     """Read `cmd` the way the shell reads quotes. Returns the command with
     escaped quotes and backslashes turned into `_` (so the segment splitter,
     which knows no escapes, sees the same strings the shell does), whether a
-    pipe joins two commands, and the text of every quoted string."""
+    pipe, here-string, heredoc or process substitution may feed text to a
+    command, and the text of every quoted string."""
     out: List[str] = []
     payloads: List[str] = []
     buf: List[str] = []
@@ -434,6 +438,20 @@ def _shell_scan(cmd: str) -> Tuple[str, bool, List[str]]:
     while i < len(cmd):
         ch = cmd[i]
         if quote == "'":
+            if ch == "'":
+                payloads.append("".join(buf))
+                buf.clear()
+                quote = None
+            else:
+                buf.append(ch)
+            out.append(ch)
+        elif quote == "$'":
+            if ch == "\\" and i + 1 < len(cmd):
+                nxt = cmd[i + 1]
+                out.append("_" if nxt in "'\\" else cmd[i:i + 2])
+                buf.append(nxt)
+                i += 2
+                continue
             if ch == "'":
                 payloads.append("".join(buf))
                 buf.clear()
@@ -461,10 +479,17 @@ def _shell_scan(cmd: str) -> Tuple[str, bool, List[str]]:
                 out.append("_" if cmd[i + 1] in "'\"" else cmd[i:i + 2])
                 i += 2
                 continue
+            if ch == "$" and cmd.startswith("$'", i):
+                quote = "$'"
+                out.append("$'")
+                i += 2
+                continue
             if ch in "'\"":
                 quote = ch
             elif ch == "|" and not cmd.startswith("||", i) and (i == 0 or cmd[i - 1] != "|"):
                 piped = True
+            elif cmd.startswith(("<<", "<(", ">("), i):
+                piped = True     # here-string, heredoc, process substitution: text may be run
             out.append(ch)
         i += 1
     return "".join(out), piped, payloads
@@ -682,13 +707,18 @@ def _push_hits_held(seg: str, cur: Optional[str], holds) -> bool:
     return False
 
 
-def merge_hold_violation(cmd: str, cwd: Optional[str] = None, _nested: bool = False) -> bool:
+_MAX_DEPTH = 3     # quoted commands inside quoted commands; deeper than this is blocked
+
+
+def merge_hold_violation(cmd: str, cwd: Optional[str] = None, _depth: int = 0) -> bool:
     """True when `cmd` merges a pull request, or pushes to the default branch,
     in a repository on the merge-hold list. Follows `cd` through the command."""
     try:
         holds = merge_hold_repos()
         if not holds:
             return False
+        if _depth > _MAX_DEPTH:
+            return True                      # no real command nests this deep
         norm, piped, payloads = _shell_scan(cmd)
         start = cwd if cwd and os.path.isabs(cwd) else None
         raw = _walk(norm, start)[0]
@@ -700,8 +730,10 @@ def merge_hold_violation(cmd: str, cwd: Optional[str] = None, _nested: bool = Fa
         if _GQL_MERGE.search(norm) and ("api.github.com/graphql" in text
                                         or any(_GH_API_GRAPHQL.search(seg) for seg, _ in steps)):
             return True
-        if piped and not _nested:
-            if any(merge_hold_violation(p, cwd, _nested=True) for p in payloads if p.strip()):
+        if piped:                            # a quoted string may be run: check it in every folder the line visits
+            dirs = list(dict.fromkeys([start] + [cur for _, cur in raw]))
+            if any(merge_hold_violation(p, d, _depth + 1)
+                   for p in payloads if p.strip() for d in dirs):
                 return True
         for seg, cur in steps:
             if _GH_PR_MERGE.search(seg) or _GH_PR_MERGE_ARGV.search(seg):

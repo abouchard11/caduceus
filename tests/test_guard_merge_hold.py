@@ -355,3 +355,23 @@ def test_prose_cannot_hide_a_merge(hold, cmd):
 
 def test_piped_push_payload(hold, held):
     assert blocked("printf '%s\\n' 'git push origin main' | bash", cwd=held)
+
+
+# ------------------------------- security review (2026-12-12, second pass): shell input forms
+
+@pytest.mark.parametrize("cmd", [
+    f"bash <<< 'gh pr merge 56 --repo {HELD}'",
+    f"bash <(echo 'gh pr merge 56 --repo {HELD}')",
+    f"echo \"echo 'gh pr merge 56 --repo {HELD}' | sh\" | sh",
+    f"echo $'it\\'s' && gh pr merge 56 --repo {HELD}",
+])
+def test_shell_input_forms(hold, cmd):
+    assert blocked(cmd)
+
+
+def test_piped_payload_runs_where_the_line_went(hold, held):
+    assert blocked(f"cd {held} && echo 'gh pr merge 56 --squash' | sh")
+
+
+def test_deep_nesting_fails_closed(hold):
+    assert guard.merge_hold_violation("echo 'echo hi' | sh", None, _depth=4) is True
