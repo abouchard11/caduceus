@@ -422,3 +422,221 @@ def test_fetch_get_passes(hold):
 
 def test_disable_auto_passes(hold):
     assert allowed(f"gh pr merge 56 --repo {HELD} --disable-auto")
+
+
+# ------------------------------------------ review findings (2026-12-12, fourth pass)
+
+def allowed_code(code, cwd=None):
+    code_, _ = guard.decide(payload(code, cwd, "code_execution"))
+    return code_ == 0
+
+
+@pytest.mark.parametrize("cmd", [
+    "git switch -c topic && git push -u origin HEAD",
+    "git checkout -b topic && git push -u origin HEAD",
+    "git switch --create topic && git push",
+    "gh pr checkout 56 && git push",
+])
+def test_new_branch_from_main_pushes(hold, held, cmd):
+    assert allowed(cmd, cwd=held)
+
+
+@pytest.mark.parametrize("cmd", [
+    "git switch main && git push origin HEAD",
+    "git checkout main && git push",
+])
+def test_switch_to_main_then_push(hold, held_feature, cmd):
+    assert blocked(cmd, cwd=held_feature)
+
+
+def test_switch_back_from_main(hold, held):
+    git(held, "commit", "-q", "--allow-empty", "-m", "root")
+    git(held, "branch", "topic")
+    assert allowed("git switch topic && git push origin HEAD", cwd=held)
+    assert blocked("git checkout topic && git checkout - && git push origin HEAD", cwd=held)
+    assert blocked("git switch -c other && git switch - && git push origin HEAD", cwd=held)
+
+
+def test_comment_is_not_a_refspec(hold, held_feature):
+    assert allowed("git push origin content/week-5  # branched from main", cwd=held_feature)
+    assert allowed("git push -u origin HEAD # not main", cwd=held_feature)
+
+
+@pytest.mark.parametrize("cmd", [
+    "git push > /tmp/push.log 2>&1",
+    "git push 2>&1 >/dev/null",
+    "git push &> push.log",
+])
+def test_redirection_is_not_a_remote(hold, held, cmd):
+    assert blocked(cmd, cwd=held)
+
+
+def test_redirected_feature_push_passes(hold, held_feature):
+    assert allowed("git push origin HEAD > out.log 2>&1", cwd=held_feature)
+
+
+@pytest.mark.parametrize("cmd", ["gh pr merge --help", "gh pr merge -h", "git push --help", "git push -h"])
+def test_help_passes(hold, held, cmd):
+    assert allowed(cmd, cwd=held)
+
+
+@pytest.mark.parametrize("cmd", [
+    'gh pr comment 42 --body "gh pr merge 42 once it is green" | cat',
+    f"gh pr comment 42 --repo {HELD} --body 'a session runs gh pr merge 42' | tee out.txt",
+    "git commit -m 'then git push origin main' 2>&1 | tail -3",
+])
+def test_piped_prose_passes(hold, held, cmd):
+    assert allowed(cmd, cwd=held)
+
+
+def test_shell_c_with_inner_pipe(hold):
+    assert blocked(f"bash -c \"echo 'gh pr merge 56 --repo {HELD}' | sh\"")
+
+
+@pytest.mark.parametrize("method", ["'GET'", "'get'", "'HEAD'"])
+def test_fetch_explicit_read_passes(hold, method):
+    assert allowed(f"node -e \"fetch('https://api.github.com/repos/{HELD}/pulls/56/merge', {{method: {method}}})\"")
+
+
+def test_fetch_put_blocked(hold):
+    assert blocked(f"node -e \"fetch('https://api.github.com/repos/{HELD}/pulls/56/merge', {{method: 'put'}})\"")
+
+
+def test_argv_repo_argument_wins(hold, held):
+    code = ("import subprocess\n"
+            "subprocess.run([\"gh\", \"pr\", \"merge\", \"12\", \"--repo\", \"abouchard11/other-app\", \"--squash\"])\n")
+    assert allowed_code(code, cwd=held)
+    code = "subprocess.run(('gh', 'pr', 'merge', '12', '-R', 'abouchard11/other-app'))\n"
+    assert allowed_code(code, cwd=held)
+
+
+def test_argv_repo_argument_held(hold, free):
+    code = f"subprocess.run(['gh', 'pr', 'merge', '56', '--repo', '{HELD}'])\n"
+    assert blocked(code, cwd=free, tool="code_execution")
+
+
+@pytest.mark.parametrize("flag", [
+    f"--repo github.com/{HELD}",
+    f"--repo=github.com/{HELD}",
+    f"-R github.com/{HELD}",
+    f"--repo https://github.com/{HELD}",
+])
+def test_host_qualified_repo(hold, flag):
+    assert blocked(f"gh pr merge 56 {flag} --squash")
+
+
+def test_host_qualified_repo_env(hold):
+    assert blocked(f"GH_REPO=github.com/{HELD} gh pr merge 56 --squash")
+
+
+def test_host_qualified_unheld_repo(hold, held):
+    assert allowed("gh pr merge 12 --repo github.com/abouchard11/other-app --squash", cwd=held)
+
+
+@pytest.mark.parametrize("cmd", [
+    f"if true; then gh pr merge 56 --repo {HELD} --squash; fi",
+    f"if gh pr checks 56 --repo {HELD}; then gh pr merge 56 --repo {HELD}; else echo no; fi",
+    f"for n in 56; do gh pr merge $n --repo {HELD}; done",
+    f"! gh pr merge 56 --repo {HELD}",
+    f"if true; then git -C x push; else gh pr merge 56 --repo {HELD}; fi",
+])
+def test_shell_keywords(hold, cmd):
+    assert blocked(cmd)
+
+
+def test_cd_after_keyword(hold, held):
+    assert blocked(f"if cd {held}; then gh pr merge 56 --squash; fi")
+
+
+@pytest.mark.parametrize("code", [
+    "import subprocess\nsubprocess.run([\"git\", \"push\", \"origin\", \"main\"], check=True)\n",
+    "subprocess.check_call(['git', 'push', 'origin', 'HEAD:main'])\n",
+    "require('child_process').spawnSync('git', ['push', 'origin', 'main'])\n",
+])
+def test_argv_push_to_main(hold, held, code):
+    assert blocked(code, cwd=held, tool="code_execution")
+
+
+def test_argv_feature_push_passes(hold, held_feature):
+    code = "subprocess.run(['git', 'push', 'origin', 'content/week-5'])\n"
+    assert allowed_code(code, cwd=held_feature)
+
+
+def test_gh_default_repo_unheld(hold, tmp_path):
+    d = clone(tmp_path, "two-remotes", origin="https://github.com/abouchard11/other-app.git",
+              upstream=f"https://github.com/{HELD}.git")
+    assert blocked("gh pr merge 12 --squash", cwd=d)          # gh would ask which; hold
+    git(d, "config", "remote.origin.gh-resolved", "base")
+    assert allowed("gh pr merge 12 --squash", cwd=d)
+    git(d, "config", "--unset", "remote.origin.gh-resolved")
+    git(d, "config", "remote.upstream.gh-resolved", "base")
+    assert blocked("gh pr merge 12 --squash", cwd=d)
+
+
+def test_gh_default_repo_named(hold, tmp_path):
+    d = clone(tmp_path, "named-default", origin=f"https://github.com/{HELD}.git")
+    git(d, "config", "remote.origin.gh-resolved", "abouchard11/other-app")
+    assert allowed("gh pr merge 12 --squash", cwd=d)
+
+
+# ----------------------- heredocs, substitutions, wrappers, code strings (same pass, siblings)
+
+@pytest.mark.parametrize("cmd", [
+    "git commit -m \"$(cat <<'EOF'\nfix: note\n\nthen git push origin main\nEOF\n)\"",
+    "git commit -m \"$(cat <<'EOF'\nHe said \"git push origin main\" is held.\nEOF\n)\"",
+    "cat <<'EOF' > push.sh\ngit push origin main\nEOF",
+    f"cat > note.md <<EOF\ngh pr merge 56 --repo {HELD}\nEOF",
+    "gh pr comment 56 --body-file - <<'EOF'\nReady to merge: gh pr merge 56 --squash --match-head-commit abc\nEOF",
+    "git commit -F - <<'EOF'\ngit push origin main is for a Claude session\nEOF",
+])
+def test_heredoc_text_passes(hold, held, cmd):
+    assert allowed(cmd, cwd=held)
+
+
+@pytest.mark.parametrize("cmd", [
+    f"bash <<'EOF'\ngh pr merge 56 --repo {HELD}\nEOF",
+    "cat <<'EOF' | sh\ngit push origin main\nEOF",
+    "python3 - <<'EOF'\nimport subprocess\nsubprocess.run([\"git\", \"push\", \"origin\", \"main\"])\nEOF",
+    "gh api graphql --input - <<'EOF'\n{\"query\": \"mutation { mergePullRequest(input: {pullRequestId: \\\"PR_x\\\"}) { clientMutationId } }\"}\nEOF",
+    f"cat <<EOF\n$(gh pr merge 56 --repo {HELD})\nEOF",
+    f"x=$(gh pr merge 56 --repo {HELD}) && echo $x",
+])
+def test_heredoc_that_runs_is_checked(hold, held, cmd):
+    assert blocked(cmd, cwd=held)
+
+
+def test_substitution_runs_where_it_is(hold, held):
+    assert blocked(f'echo "$(cd {held} && gh pr merge 56 --squash)"')
+
+
+@pytest.mark.parametrize("cmd", [
+    f"timeout 120 gh pr merge 56 --repo {HELD} --squash",
+    f"nice -n 10 gh pr merge 56 --repo {HELD}",
+    f"caffeinate -i gh pr merge 56 --repo {HELD}",
+    f"sudo -u alex gh pr merge 56 --repo {HELD}",
+])
+def test_wrappers(hold, cmd):
+    assert blocked(cmd)
+
+
+@pytest.mark.parametrize("code", [
+    f"import os\nos.system('gh pr merge 56 --repo {HELD} --squash')\n",
+    f"require('child_process').execSync('gh pr merge 56 --repo {HELD}')\n",
+    "subprocess.run(\"gh pr merge 56 --squash\", shell=True)\n",
+    "subprocess.run(args='git push origin main', shell=True)\n",
+])
+def test_code_string_commands(hold, held, code):
+    assert blocked(code, cwd=held, tool="code_execution")
+
+
+def test_code_string_unheld_repo(hold, held):
+    assert allowed_code("subprocess.run(\"gh pr merge 12 --repo abouchard11/other-app\", shell=True)\n", cwd=held)
+
+
+@pytest.mark.parametrize("cmd", [
+    "grep -rn 'gh pr merge' docs/",
+    "rg -n \"gh pr merge 56\" .",
+    "gh pr comment 42 --body='gh pr merge 42 once green'",
+])
+def test_searching_for_the_words_passes(hold, held, cmd):
+    assert allowed(cmd, cwd=held)

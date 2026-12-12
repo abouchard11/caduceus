@@ -148,11 +148,15 @@ OWN_GITHUB_OWNERS = ("abouchard11",)
 THIRD_PARTY = _r("CRITICAL", "third-party-repo", r"(?!)",
                  "it writes to a GitHub repository Alex does not own")
 
+# Words that may stand before a command at the start of a segment: `then gh ...`, `! gh ...`.
+_KEYWORDS = r"(?:(?:if|then|else|elif|do|while|until|time)\s+|[!{(]\s*)*"
+# gh takes [HOST/]OWNER/REPO and URLs; an owner has no dot, so a dotted first part is a host.
+_HOST = r"(?:(?:https?|ssh)://(?:git@)?)?(?:[\w-]+(?:\.[\w-]+)+/|git@[\w.-]+:)?"
 _GIT_GLOBAL_OPTS = r"(?:\s+(?:-C\s+(?:'[^']*'|\"[^\"]*\"|\S+)|-c\s+\S+|--[\w-]+(?:=\S+)?))*"
 _GIT_PUSH = re.compile(r"\bgit(?P<pre>" + _GIT_GLOBAL_OPTS + r")\s+push\b(?P<post>.*)", re.S)
 _GIT_C = re.compile(r"\s-C\s+(?P<path>'[^']*'|\"[^\"]*\"|\S+)")
-_CD = re.compile(r"^(?:builtin\s+)?(?:cd|pushd)\s+(?:--\s+)?(?P<path>'[^']*'|\"[^\"]*\"|\S+)")
-_POPD = re.compile(r"^popd\b")
+_CD = re.compile(r"^" + _KEYWORDS + r"(?:builtin\s+)?(?:cd|pushd)\s+(?:--\s+)?(?P<path>'[^']*'|\"[^\"]*\"|\S+)")
+_POPD = re.compile(r"^" + _KEYWORDS + r"popd\b")
 _GH_WRITE = re.compile(
     r"\bgh\s+(?:pr\s+(?:create|comment|edit|close|reopen|ready|review|merge|update-branch|lock|unlock)"
     r"|issue\s+(?:create|comment|edit|close|reopen|delete|lock|unlock|pin|unpin|transfer|develop)"
@@ -163,8 +167,7 @@ _READ_METHOD = re.compile(r"(?:\s-X\s*|--(?:method|request)[=\s]+)['\"]?(?:GET|H
 _GH_FIELD = re.compile(r"\s(?:-f|-F|--field|--raw-field|--input)\b")
 _CURL_BODY = re.compile(r"\s(?:-d|--data(?:-raw|-binary|-urlencode)?|--json|-F|--form|-T|--upload-file)\b")
 _REPO_FLAG = re.compile(
-    r"(?:\s-R\s*|--repo[=\s]+|\bGH_REPO=)['\"]?(?:https?://github\.com/|git@github\.com:)?"
-    r"(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+)")
+    r"(?:\s-R\s*|--repo[=\s]+|\bGH_REPO=)['\"]?" + _HOST + r"(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+)")
 _GITHUB_URL = re.compile(
     r"(?<!api\.)github\.com[/:](?P<owner>[\w.-]+)/(?P<repo>[\w.-]+?)(?:\.git)?(?=$|[/\s'\"#?])", re.I)
 _API_REPO = re.compile(r"(?:^|[\s'\"/])repos/(?P<owner>[\w.{}:-]+)/(?P<repo>[\w.{}:-]+)")
@@ -370,14 +373,23 @@ def third_party_violation(cmd: str, cwd: Optional[str] = None) -> bool:
 # `gh api graphql` or to api.github.com/graphql is blocked whatever the
 # repository, because a node id does not say which repository it belongs to.
 # Reading is never blocked, and neither is opening, editing, commenting on or
-# marking a pull request ready, nor a dry-run push. Quoted text in a command
-# that only carries text (a comment, a commit message, echo) is prose, not a
-# command, unless it runs something ($(...), backticks) or the line can feed
-# text to a command (a pipe, here-string, heredoc or process substitution), in
-# which case every quoted string is also checked as a command, in every folder
-# the line visits, three levels deep (deeper is blocked). Escaped quotes and
-# $'...' are read the way bash reads them. A list that exists but cannot be
-# read holds every repository. The rule is for an agent that means well: it
+# marking a pull request ready, nor a dry-run push or --help.
+#
+# The line is read the way the shell reads it. Comments and redirections are
+# not arguments. A branch the line switches to first (git switch/checkout,
+# gh pr checkout) is the one a later push in it uses. `then`, `!`, `timeout 60`
+# and the like may stand before a command. gh's choice of repository is
+# followed: --repo [HOST/]OWNER/REPO, GH_REPO, then `gh repo set-default`, then
+# the clone (with several remotes and no default, any held remote holds). What
+# $(...) and backticks run is checked as a command wherever it sits. Quoted text
+# and heredoc bodies are data, unless the line feeds them to a shell or
+# interpreter (a pipe, here-string, heredoc, process substitution, `sh -c`,
+# `eval`): then they are checked as commands too, in every folder the line
+# visits, three levels deep (deeper is blocked). In code, a command written as
+# an argument list (subprocess.run([...]), spawn("git", [...])) or as a string
+# passed to a call (os.system("gh ...")) is read as the shell line it stands
+# for. Escaped quotes and $'...' are read the way bash reads them. A list that
+# exists but cannot be read holds every repository. The rule is for an agent that means well: it
 # catches the forms such an agent writes, not deliberate evasion.
 #
 # Not covered: a script that builds the merge URL on one line and sends it on
@@ -396,16 +408,37 @@ MERGE_HOLD_REASON = (
     "ready to merge, with the head commit, and stop.")
 
 _DEFAULT_BRANCHES = ("main", "master")
-_REPO_OPT = re.compile(r"(?:\s-R\s*|--repo[=\s]+)['\"]?(?:https?://github\.com/|git@github\.com:)?"
-                       r"(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+)")
-_GH_REPO_ENV = re.compile(r"\bGH_REPO=['\"]?(?:https?://github\.com/|git@github\.com:)?"
-                          r"(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+)")
-_CMD_START = (r"(?:^|\$\(|`|\b(?:ba|z)?sh\s+-l?c\s+['\"]|\beval\s+['\"]?"
-              r"|\b(?:xargs|env|command|exec|nohup|time|sudo)\s+(?:-\S+\s+)*)")
+_REPO_OPT = re.compile(r"(?:\s-R\s*|--repo[=\s]+)['\"]?" + _HOST + r"(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+)")
+_GH_REPO_ENV = re.compile(r"\bGH_REPO=['\"]?" + _HOST + r"(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+)")
+# Commands that run the command after them: `timeout 60 gh ...`, `nice -n 10 git ...`.
+_WRAP = (r"(?:(?:xargs|env|command|exec|nohup|time|sudo|doas|nice|caffeinate|stdbuf|unbuffer|ionice|chronic)"
+         r"\s+(?:-\S+\s+(?:[^-\s]\S*\s+)?)*|timeout\s+(?:-\S+\s+(?:[^-\s]\S*\s+)?)*\d\S*\s+)")
+_CMD_START = (r"(?:^" + _KEYWORDS + r"|\$\(|`|\b(?:ba|z)?sh\s+-l?c\s+['\"]|\beval\s+['\"]?"
+              r"|\b" + _WRAP + r")")
 _ENV_ASSIGN = r"(?:[A-Za-z_]\w*=(?:'[^']*'|\"[^\"]*\"|\S+)\s+)*"
 _GH_PR_MERGE = re.compile(
     _CMD_START + r"\s*" + _ENV_ASSIGN
     + r"(?:\S*/)?gh\s+pr\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)*merge\b")   # `gh pr --repo X merge` too
+_GH_PR_CHECKOUT = re.compile(
+    _CMD_START + r"\s*" + _ENV_ASSIGN + r"(?:\S*/)?gh\s+pr\s+(?:(?:-R|--repo)(?:=|\s+)\S+\s+)*checkout\b")
+_GIT_SWITCH = re.compile(r"^" + _KEYWORDS + _ENV_ASSIGN + r"(?:\S*/)?git(?P<pre>" + _GIT_GLOBAL_OPTS
+                         + r")\s+(?P<verb>switch|checkout)\b(?P<post>.*)", re.S)
+_HELP = re.compile(r"(?:^|\s)(?:--help|-h)(?=\s|$)")
+# A shell or interpreter that may run what a pipe, heredoc or here-string feeds it.
+_INTERPRETER = re.compile(
+    r"^" + _KEYWORDS + r"(?:" + _WRAP + r")*" + _ENV_ASSIGN
+    + r"(?:\S*/)?(?:(?:ba|z|da|k|c|tc|fi)?sh|python[\d.]*|node|deno|bun|perl|ruby|php|osascript|pwsh"
+      r"|lua|tclsh|g?awk|xargs|parallel|eval|source|\.)(?=\s|$)")
+# `sh -c '...'`, `eval "..."`: the quoted text is the command.
+_SHELL_C = re.compile(r"(?:^|[\s(`])(?:\S*/)?(?:(?:ba|z|da|k)?sh\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c[a-zA-Z]*|eval)\s+[\'\"$]")
+# A command written as an argument list: subprocess.run(["git", "push", ...]), spawn("gh", ["pr", ...]).
+_ARGV_SEQ = re.compile(
+    r"""(?:(?P<q>['"])(?P<prog>(?:[^'"\s]*/)?(?:gh|git))(?P=q)\s*,\s*)?[\[(](?P<body>[^\[\]()]*)[\])]""")
+_STR_LIT = re.compile(r"""^[rRbBuUfF]{0,2}(['"`])(.*)\1$""", re.S)
+_HEREDOC = re.compile(r"<<(?P<strip>-?)[ \t]*(?:'(?P<sq>[^'\n]*)'|\"(?P<dq>[^\"\n]*)\"|(?P<esc>\\?)(?P<bare>[^\s;&|<>()'\"]+))")
+# A string in code that holds a command: os.system('gh ...'), run("git ...", shell=True).
+_CODE_CMD = re.compile(r"^\s*(?:\S*/)?(?:gh|git)\s")
+_REDIR = re.compile(r"^(?:\d*|&)(?:>>?|<<?<?|>&|<&|>\|)(?P<target>.*)$")
 _GH_PR_MERGE_ARGV = re.compile(r"""['"](?:\S*/)?gh['"]\s*,\s*['"]pr['"]\s*,\s*['"]merge['"]""")
 _REST_MERGE = re.compile(
     r"repos/(?P<owner>[\w.{}:-]+)/(?P<repo>[\w.{}:-]+)/(?:pulls/[^/\s'\"]+/merge|merges)(?![\w/-])")
@@ -416,95 +449,258 @@ _PUSH_ALL = {"--all", "--mirror", "--branches"}
 _DRY_RUN = re.compile(r"--dry-run|-[a-zA-Z]*n[a-zA-Z]*")
 # Commands that only carry text: what is quoted in them is prose, not something run.
 _PROSE_CMD = re.compile(
-    r"^" + _ENV_ASSIGN + r"(?:\S*/)?(?:gh\s+(?:pr|issue)\s+(?:comment|create|edit|review|close|reopen)"
+    r"^" + _KEYWORDS + _ENV_ASSIGN + r"(?:\S*/)?(?:gh\s+(?:pr|issue)\s+(?:comment|create|edit|review|close|reopen)"
     r"|gh\s+release\s+(?:create|edit)|hermes\s+(?:kanban|send)\b|git\s+(?:commit|tag)|echo|printf)\b")
 _QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
 
 
 def _unquote_prose(seg: str) -> str:
-    """Blank the quoted text of a text-only command. A double-quoted string
-    that runs something ($(...) or backticks) is kept: the shell runs it."""
-    if not _PROSE_CMD.match(seg):
-        return seg
-    return _QUOTED.sub(lambda m: m.group(0) if m.group(0).startswith('"')
-                       and ("$(" in m.group(0) or "`" in m.group(0)) else "''", seg)
+    """Blank the quoted text of a text-only command. What a $(...) or backtick
+    in it runs has already been taken out and is checked on its own."""
+    return _QUOTED.sub("''", seg) if _PROSE_CMD.match(seg) else seg
 
 
-def _shell_scan(cmd: str) -> Tuple[str, bool, List[str]]:
-    """Read `cmd` the way the shell reads quotes. Returns the command with
-    escaped quotes and backslashes turned into `_` (so the segment splitter,
-    which knows no escapes, sees the same strings the shell does), whether a
-    pipe, here-string, heredoc or process substitution may feed text to a
-    command, and the text of every quoted string."""
+def _heredoc_spec(m) -> Tuple[bool, str, bool]:
+    """(strip leading tabs, delimiter, body is expanded) of a `<<WORD` match."""
+    delim = next(g for g in (m.group("sq"), m.group("dq"), m.group("bare")) if g is not None)
+    return bool(m.group("strip")), delim, m.group("bare") is not None and not m.group("esc")
+
+
+def _heredoc_bodies(cmd: str, i: int, pending: list) -> Tuple[int, List[Tuple[str, bool]]]:
+    """Read, from `i`, the bodies of the heredocs opened on the line before."""
+    bodies = []
+    for strip, delim, expands in pending:
+        lines = []
+        while i < len(cmd):
+            j = cmd.find("\n", i)
+            j = len(cmd) if j < 0 else j
+            line, i = cmd[i:j], j + 1
+            if (line.lstrip("\t") if strip else line) == delim:
+                break
+            lines.append(line)
+        bodies.append(("\n".join(lines), expands))
+    return min(i, len(cmd)), bodies
+
+
+def _comment_at(cmd: str, i: int) -> bool:
+    return cmd[i] == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|()")
+
+
+def _subst_end(cmd: str, i: int) -> int:
+    """Index just past the `)` that closes a `$(` whose body starts at `i`."""
+    depth, quote, pending, n = 1, None, [], len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if quote == "'":
+            quote = None if ch == "'" else quote
+        elif quote == '"':
+            if ch == "\\":
+                i += 1
+            elif ch == '"':
+                quote = None
+            elif cmd.startswith("$(", i):
+                i = _subst_end(cmd, i + 2)
+                continue
+        elif ch == "\\":
+            i += 1
+        elif ch in "'\"":
+            quote = ch
+        elif _comment_at(cmd, i):
+            end = cmd.find("\n", i)
+            i = n if end < 0 else end
+            continue
+        elif ch == "\n" and pending:
+            i, _ = _heredoc_bodies(cmd, i + 1, pending)
+            pending = []
+            continue
+        elif cmd.startswith("<<", i) and not cmd.startswith("<<<", i) and _HEREDOC.match(cmd, i):
+            m = _HEREDOC.match(cmd, i)
+            pending.append(_heredoc_spec(m))
+            i = m.end()
+            continue
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def _tick_end(cmd: str, i: int) -> int:
+    """Index just past the backtick that closes one whose body starts at `i`."""
+    while i < len(cmd):
+        if cmd[i] == "\\":
+            i += 2
+            continue
+        if cmd[i] == "`":
+            return i + 1
+        i += 1
+    return len(cmd)
+
+
+def _substitutions(text: str) -> List[str]:
+    """The $(...) and backtick commands in text the shell expands (an unquoted heredoc)."""
+    out, i = [], 0
+    while i < len(text):
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text.startswith("$(", i):
+            j = _subst_end(text, i + 2)
+            out.append(text[i + 2:j - 1] if text[j - 1:j] == ")" else text[i + 2:j])
+            i = j
+            continue
+        if text[i] == "`":
+            j = _tick_end(text, i + 1)
+            out.append(text[i + 1:j - 1] if text[j - 1:j] == "`" else text[i + 1:j])
+            i = j
+            continue
+        i += 1
+    return out
+
+
+def _in_code_call(cmd: str, i: int) -> bool:
+    """A quote at `i` opens a call's argument or an assignment, not a shell flag's value."""
+    j = i - 1
+    while j >= 0 and cmd[j].isspace():
+        j -= 1
+    if j < 0 or cmd[j] not in "([,=":
+        return False
+    if cmd[j] != "=":
+        return True
+    k = j - 1
+    while k >= 0 and not cmd[k].isspace():
+        k -= 1
+    return not cmd[k + 1:j].startswith("-")     # `--body='...'` is a flag's value
+
+
+def _shell_scan(cmd: str) -> Tuple[str, bool, List[str], List[str], List[str]]:
+    """Read `cmd` the way the shell reads quotes. Returns:
+    - the command with escaped quotes and backslashes turned into `_`, comments
+      and heredoc bodies dropped and each $(...) or backtick body turned into
+      `_` (so the segment splitter, which knows no escapes, sees what the shell does);
+    - whether a pipe, here-string, heredoc or process substitution may feed text to a command;
+    - the text of every quoted string and heredoc body (run only when fed to a shell);
+    - every $(...) and backtick body (the shell runs these wherever they are);
+    - quoted strings in code that hold a gh or git command."""
     out: List[str] = []
     payloads: List[str] = []
+    subs: List[str] = []
+    calls: List[str] = []
     buf: List[str] = []
-    quote, piped, i = None, False, 0
-    while i < len(cmd):
+    pending: list = []
+    quote, piped, code, i, n = None, False, False, 0, len(cmd)
+
+    def closed():
+        text = "".join(buf)
+        buf.clear()
+        payloads.append(text)
+        if code and _CODE_CMD.match(text):
+            calls.append(text)
+
+    def substitution(at: int, tick: bool) -> int:
+        j = _tick_end(cmd, at + 1) if tick else _subst_end(cmd, at + 2)
+        body = cmd[at + 1:j - 1] if tick else cmd[at + 2:j - 1]
+        subs.append(body)
+        out.append("`_`" if tick else "$(_)")
+        if quote:
+            buf.append(cmd[at:j])
+        return j
+
+    while i < n:
         ch = cmd[i]
         if quote == "'":
             if ch == "'":
-                payloads.append("".join(buf))
-                buf.clear()
+                closed()
                 quote = None
             else:
                 buf.append(ch)
             out.append(ch)
         elif quote == "$'":
-            if ch == "\\" and i + 1 < len(cmd):
+            if ch == "\\" and i + 1 < n:
                 nxt = cmd[i + 1]
                 out.append("_" if nxt in "'\\" else cmd[i:i + 2])
                 buf.append(nxt)
                 i += 2
                 continue
             if ch == "'":
-                payloads.append("".join(buf))
-                buf.clear()
+                closed()
                 quote = None
             else:
                 buf.append(ch)
             out.append(ch)
         elif quote == '"':
-            if ch == "\\" and i + 1 < len(cmd) and cmd[i + 1] == "\n":
+            if ch == "\\" and i + 1 < n and cmd[i + 1] == "\n":
                 i += 2                       # removed inside double quotes too
                 continue
-            if ch == "\\" and i + 1 < len(cmd):
+            if ch == "\\" and i + 1 < n:
                 nxt = cmd[i + 1]
-                keep = "_" if nxt in "\"\\" else cmd[i:i + 2]
-                out.append(keep)
+                out.append("_" if nxt in "\"\\" else cmd[i:i + 2])
                 buf.append(nxt)
                 i += 2
                 continue
+            if cmd.startswith("$(", i) or ch == "`":
+                i = substitution(i, ch == "`")
+                continue
             if ch == '"':
-                payloads.append("".join(buf))
-                buf.clear()
+                closed()
                 quote = None
             else:
                 buf.append(ch)
             out.append(ch)
         else:
-            if ch == "\\" and i + 1 < len(cmd) and cmd[i + 1] == "\n":
+            if ch == "\\" and i + 1 < n and cmd[i + 1] == "\n":
                 out.append(" ")              # line continuation: one command
                 i += 2
                 continue
-            if ch == "\\" and i + 1 < len(cmd):
+            if ch == "\\" and i + 1 < n:
                 out.append("_" if cmd[i + 1] in "'\"" else cmd[i:i + 2])
                 i += 2
                 continue
-            if ch == "$" and cmd.startswith("$'", i):
-                quote = "$'"
+            if _comment_at(cmd, i):
+                end = cmd.find("\n", i)     # a comment runs to the end of the line
+                i = n if end < 0 else end
+                continue
+            if ch == "\n" and pending:
+                out.append("\n")
+                i, bodies = _heredoc_bodies(cmd, i + 1, pending)
+                pending = []
+                for body, expands in bodies:
+                    payloads.append(body)
+                    if expands:
+                        subs.extend(_substitutions(body))
+                continue
+            if cmd.startswith("$(", i) or ch == "`":
+                i = substitution(i, ch == "`")
+                continue
+            if cmd.startswith("$'", i):
+                quote, code = "$'", False
                 out.append("$'")
                 i += 2
                 continue
+            heredoc = _HEREDOC.match(cmd, i) if cmd.startswith("<<", i) and not cmd.startswith("<<<", i) else None
+            if heredoc:
+                pending.append(_heredoc_spec(heredoc))
+                piped = True                 # a heredoc feeds its body to the command
+                out.append(cmd[i:heredoc.end()])
+                i = heredoc.end()
+                continue
+            if cmd.startswith("<<<", i):
+                piped = True                 # here-string: its word is fed to the command
+                out.append("<<<")
+                i += 3
+                continue
             if ch in "'\"":
-                quote = ch
+                quote, code = ch, _in_code_call(cmd, i)
             elif ch == "|" and not cmd.startswith("||", i) and (i == 0 or cmd[i - 1] != "|"):
                 piped = True
-            elif cmd.startswith(("<<", "<(", ">("), i):
-                piped = True     # here-string, heredoc, process substitution: text may be run
+            elif cmd.startswith(("<(", ">("), i):
+                piped = True     # process substitution: text may be run
             out.append(ch)
         i += 1
-    return "".join(out), piped, payloads
+    return "".join(out), piped, payloads, subs, calls
 
 
 class _HoldAll(frozenset):
@@ -562,12 +758,14 @@ def _git_out(directory: Optional[str], *args: str) -> List[str]:
     return [l.strip() for l in res.stdout.splitlines() if l.strip()] if res.returncode == 0 else []
 
 
-def _remote_slugs(directory: Optional[str], push_only: bool = False) -> Dict[str, set]:
-    """GitHub repositories of each remote: fetch and push URLs, or push URLs only."""
+def _remote_slugs(directory: Optional[str], push_only: bool = False,
+                  fetch_only: bool = False) -> Dict[str, set]:
+    """GitHub repositories of each remote: fetch and push URLs, or one kind only."""
     found: Dict[str, set] = {}
     for line in _git_out(directory, "remote", "-v"):
         parts = line.split()
-        if len(parts) < 2 or (push_only and parts[-1] != "(push)"):
+        if len(parts) < 2 or (push_only and parts[-1] != "(push)") \
+                or (fetch_only and parts[-1] != "(fetch)"):
             continue
         m = _GITHUB_URL.search(parts[1])
         if m:
@@ -576,6 +774,20 @@ def _remote_slugs(directory: Optional[str], push_only: bool = False) -> Dict[str
 
 
 def _clone_is_held(directory: Optional[str], holds) -> bool:
+    """The repository gh works on in this clone: the one `gh repo set-default`
+    chose, else any remote's (with several, gh asks which; a seat cannot answer)."""
+    chosen = set()
+    for line in _git_out(directory, "config", "--get-regexp", r"^remote\..*\.gh-resolved$"):
+        key, _, value = line.partition(" ")
+        remote, value = key[len("remote."):-len(".gh-resolved")], value.strip()
+        if value == "base":
+            chosen |= _remote_slugs(directory, fetch_only=True).get(remote, set())
+        else:
+            m = re.fullmatch(r"(?:[\w-]+(?:\.[\w-]+)+/)?([\w.-]+)/([\w.-]+)", value)
+            if m:
+                chosen.add(_slug(m.group(1), m.group(2)))
+    if chosen:
+        return any(s in holds for s in chosen)
     return any(s in holds for slugs in _remote_slugs(directory).values() for s in slugs)
 
 
@@ -612,7 +824,12 @@ def _is_write_call(seg: str) -> bool:
         return bool(_CURL_BODY.search(seg))
     if re.search(r"\b(?:put|post)\b", seg, re.I):     # requests.put(...), method: "POST"
         return True
-    return bool(re.search(r"\bfetch\(", seg) and re.search(r"\b(?:method|body)\s*:", seg))
+    if not re.search(r"\bfetch\(", seg):
+        return False
+    if re.search(r"\bbody\s*:", seg):
+        return True
+    method = re.search(r"\bmethod\s*:\s*(?P<v>\S+)", seg)
+    return bool(method) and not re.match(r"""['"`](?:GET|HEAD)['"`]""", method.group("v"), re.I)
 
 
 def _current_branch(directory: Optional[str]) -> Optional[str]:
@@ -620,13 +837,80 @@ def _current_branch(directory: Optional[str]) -> Optional[str]:
     return out[0] if out else None
 
 
-def _hits_default_branch(dst: str, directory: Optional[str]) -> bool:
-    """`dst` is a push destination: a branch, refs/heads/<x>, HEAD, a pattern,
-    or empty for a matching push (`:`)."""
+_ASK = object()          # previous branch not read yet
+_PR_HEAD = "\0pr-head"   # after `gh pr checkout`: the pull request's branch, never its base
+
+
+def _branch_state(directory: Optional[str], branches: Dict) -> list:
+    """[current, previous] branch of `directory` as the line has left it so far."""
+    if directory not in branches:
+        branches[directory] = [_current_branch(directory), _ASK]
+    return branches[directory]
+
+
+def _switch_target(verb: str, tokens: List[str]) -> Tuple[bool, Optional[str]]:
+    """What `git switch|checkout <tokens>` leaves checked out: (switched, branch).
+    The branch is None when detached and "-" for the previous one."""
+    positional, i = [], 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--":
+            return False, None               # paths: no switch
+        if t in ("-c", "-C", "--create", "--force-create", "-b", "-B", "--orphan") and i + 1 < len(tokens):
+            return True, tokens[i + 1]
+        if re.fullmatch(r"-[cCbB].+", t):
+            return True, t[2:]
+        if t.startswith(("--create=", "--force-create=", "--orphan=")):
+            return True, t.partition("=")[2]
+        if t in ("-d", "--detach"):
+            return True, None
+        if t == "-" or not t.startswith("-"):
+            positional.append(t)
+        i += 1
+    if not positional or (verb == "checkout" and len(positional) > 1):
+        return False, None                   # checkout <tree-ish> <paths>
+    return True, positional[0]
+
+
+def _tokens(text: str) -> List[str]:
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+def _note_switch(seg: str, cur: Optional[str], branches: Dict) -> bool:
+    """Record a branch switch in `seg`, so a later push in the same line reads
+    the branch it will run on. True when `seg` switches."""
+    m = _GIT_SWITCH.match(seg)
+    if m:
+        c = _GIT_C.search(m.group("pre"))
+        directory = _path(cur, c.group("path")) if c else cur
+        switched, target = _switch_target(m.group("verb"), _tokens(m.group("post")))
+        if not switched:
+            return False
+    elif _GH_PR_CHECKOUT.search(seg):
+        directory, target = cur, _PR_HEAD
+    else:
+        return False
+    state = _branch_state(directory, branches)
+    if target == "-":
+        prev = state[1]
+        if prev is _ASK:
+            out = _git_out(directory, "rev-parse", "--abbrev-ref", "@{-1}")
+            prev = out[0] if out else None
+        target = prev
+    branches[directory] = [target, state[0]]
+    return True
+
+
+def _hits_default_branch(dst: str, branch: Optional[str]) -> bool:
+    """`dst` is a push destination: a branch, refs/heads/<x>, HEAD (which is
+    `branch`), a pattern, or empty for a matching push (`:`)."""
     if dst in ("", ":"):
         return True                          # matching push: every branch both sides have
     if dst == "HEAD":
-        dst = _current_branch(directory) or ""
+        dst = branch or ""
     if "*" in dst:
         return any(fnmatch.fnmatchcase(name, dst) for b in _DEFAULT_BRANCHES
                    for name in (b, "heads/" + b, "refs/heads/" + b))
@@ -679,27 +963,30 @@ def _implicit_destinations(directory: Optional[str], remote: Optional[str],
     return [branch]                          # current, simple
 
 
-def _push_hits_held(seg: str, cur: Optional[str], holds) -> bool:
+def _push_hits_held(seg: str, cur: Optional[str], holds, branches: Optional[Dict] = None) -> bool:
     m = _GIT_PUSH.search(seg)
     if not m:
         return False
     cfg = tuple(v.strip("'\"") for v in re.findall(r"\s-c\s+('[^']*'|\"[^\"]*\"|\S+)", m.group("pre")))
     token = _GIT_CFG.set(cfg)
     try:
-        return _push_decision(m, cur, holds)
+        return _push_decision(m, cur, holds, {} if branches is None else branches)
     finally:
         _GIT_CFG.reset(token)
 
 
-def _push_decision(m, cur: Optional[str], holds) -> bool:
+def _push_decision(m, cur: Optional[str], holds, branches: Dict) -> bool:
     c = _GIT_C.search(m.group("pre"))
     directory = _path(cur, c.group("path")) if c else cur
-    try:
-        tokens = shlex.split(m.group("post"))
-    except ValueError:
-        tokens = m.group("post").split()
-    positional, flags, repo_opt, pending = [], set(), None, None
-    for tok in tokens:
+    positional, flags, repo_opt, pending, skip = [], set(), None, None, False
+    for tok in _tokens(m.group("post")):
+        if skip:                             # the file of a `>` written apart
+            skip = False
+            continue
+        redir = _REDIR.match(tok)
+        if redir or tok == "&":              # redirection or background: not an argument
+            skip = bool(redir) and not redir.group("target")
+            continue
         if pending:
             if pending == "--repo":
                 repo_opt = tok
@@ -713,9 +1000,9 @@ def _push_decision(m, cur: Optional[str], holds) -> bool:
                 repo_opt = value
         else:
             positional.append(tok)
-    if any(_DRY_RUN.fullmatch(f) for f in flags):
+    if any(_DRY_RUN.fullmatch(f) for f in flags) or flags & {"--help", "-h"}:
         return False                         # updates no ref
-    branch = _current_branch(directory)
+    branch = _branch_state(directory, branches)[0]
     target = positional[0] if positional else (repo_opt or _push_remote(directory, branch))
     url = _GITHUB_URL.search(target)
     remote = None if url else target
@@ -735,7 +1022,7 @@ def _push_decision(m, cur: Optional[str], holds) -> bool:
     if not refspecs:
         if "--tags" in flags:
             return False                     # tags only
-        return any(_hits_default_branch(d, directory)
+        return any(_hits_default_branch(d, branch)
                    for d in _implicit_destinations(directory, remote, branch))
     mapped = [c.lstrip("+").partition(":") for c in
               (_git_out(directory, "config", "--get-all", f"remote.{remote}.push") if remote else [])]
@@ -744,17 +1031,62 @@ def _push_decision(m, cur: Optional[str], holds) -> bool:
         if spec == ":":
             return True
         src, colon, dst = spec.partition(":")
-        if _hits_default_branch(dst if colon else src, directory):
+        if _hits_default_branch(dst if colon else src, branch):
             return True
         if not colon:                        # remote.<r>.push may send this source elsewhere
             name = _full_ref(branch if src == "HEAD" and branch else src)
             if any(c_colon and fnmatch.fnmatchcase(name, _full_ref(c_src))
-                   and _hits_default_branch(c_dst, directory) for c_src, c_colon, c_dst in mapped):
+                   and _hits_default_branch(c_dst, branch) for c_src, c_colon, c_dst in mapped):
                 return True
     return False
 
 
 _MAX_DEPTH = 3     # quoted commands inside quoted commands; deeper than this is blocked
+
+
+def _split_commas(body: str) -> List[str]:
+    parts, buf, quote = [], [], None
+    for ch in body:
+        if quote:
+            quote = None if ch == quote else quote
+        elif ch in "'\"`":
+            quote = ch
+        elif ch == ",":
+            parts.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+def _argv_commands(seg: str) -> List[str]:
+    """Commands written as argument lists, as the shell line each stands for.
+    An element that is not a string literal becomes `_`."""
+    out = []
+    for m in _ARGV_SEQ.finditer(seg):
+        words = [m.group("prog")] if m.group("prog") else []
+        for el in _split_commas(m.group("body")):
+            el = el.strip()
+            if el:
+                lit = _STR_LIT.match(el)
+                words.append(lit.group(2) if lit else "_")
+        if words and re.fullmatch(r"(?:\S*/)?(?:gh|git)", words[0]):
+            out.append(" ".join(shlex.quote(w) for w in words))
+    return out
+
+
+def _segment_hits(seg: str, cur: Optional[str], holds, branches: Dict) -> bool:
+    """One command: a merge of a held repository's pull request, or a push to its default branch."""
+    if _GH_PR_MERGE.search(seg):
+        bare = _QUOTED.sub("''", seg)
+        if not re.search(r"--disable-auto\b", bare) and not _HELP.search(bare) \
+                and _target_is_held(seg, cur, holds):
+            return True
+    rest = _REST_MERGE.search(seg)
+    if rest and _is_write_call(seg) and _target_is_held(seg, cur, holds, api=rest):
+        return True
+    return _push_hits_held(seg, cur, holds, branches)
 
 
 def merge_hold_violation(cmd: str, cwd: Optional[str] = None, _depth: int = 0) -> bool:
@@ -766,32 +1098,39 @@ def merge_hold_violation(cmd: str, cwd: Optional[str] = None, _depth: int = 0) -
             return False
         if _depth > _MAX_DEPTH:
             return True                      # no real command nests this deep
-        norm, piped, payloads = _shell_scan(cmd)
+        norm, piped, payloads, subs, calls = _shell_scan(cmd)
         start = cwd if cwd and os.path.isabs(cwd) else None
         raw = _walk(norm, start)[0]
-        # Quoted text is prose only in a text-only command whose output goes nowhere:
-        # with a pipe, a quoted string may be what the next command runs.
-        steps = raw if piped else [(_unquote_prose(seg), cur) for seg, cur in raw]
+        # Quoted text is prose only in a text-only command: when the line feeds a
+        # shell or interpreter, a quoted string may be what that runs.
+        feeds = piped and any(_INTERPRETER.match(seg) for seg, _ in raw)
+        steps = raw if feeds else [(_unquote_prose(seg), cur) for seg, cur in raw]
         text = "\n".join(seg for seg, _ in steps)
         # The mutation may sit anywhere (a file written first, stdin); the call must not be prose.
-        if _GQL_MERGE.search(norm) and ("api.github.com/graphql" in text
+        if _GQL_MERGE.search(cmd) and ("api.github.com/graphql" in text
                                         or any(_GH_API_GRAPHQL.search(seg) for seg, _ in steps)):
             return True
-        if piped:                            # a quoted string may be run: check it in every folder the line visits
-            dirs = list(dict.fromkeys([start] + [cur for _, cur in raw]))
-            if any(merge_hold_violation(p, d, _depth + 1)
-                   for p in payloads if p.strip() for d in dirs):
-                return True
+        dirs = list(dict.fromkeys([start] + [cur for _, cur in raw]))
+        # Text that may be run is checked in every folder the line visits: what
+        # $(...) and backticks run, command strings in code, and quoted strings
+        # and heredoc bodies fed to a shell (or to `sh -c`, `eval`).
+        run = subs + calls + (payloads if feeds else
+                              [p for (step, _), (seg, _) in zip(steps, raw)
+                               if _SHELL_C.search(step) for p in _shell_scan(seg)[2]])
+        if any(merge_hold_violation(p, d, _depth + 1) for p in run if p.strip() for d in dirs):
+            return True
+        branches: Dict = {}                  # branches the line switches to, by folder
         for seg, cur in steps:
-            if (_GH_PR_MERGE.search(seg) or _GH_PR_MERGE_ARGV.search(seg)) \
-                    and not re.search(r"--disable-auto\b", seg):
-                if _target_is_held(seg, cur, holds):
-                    return True
-            rest = _REST_MERGE.search(seg)
-            if rest and _is_write_call(seg) and _target_is_held(seg, cur, holds, api=rest):
+            if _note_switch(seg, cur, branches):
+                continue
+            argv = _argv_commands(seg)
+            if any(_segment_hits(a, cur, holds, branches) for a in argv):
                 return True
-            if _push_hits_held(seg, cur, holds):
+            if _segment_hits(seg, cur, holds, branches):
                 return True
+            if _GH_PR_MERGE_ARGV.search(seg) and not any(_GH_PR_MERGE.search(a) for a in argv) \
+                    and _target_is_held(seg, cur, holds):
+                return True                  # an argument list the guard could not read
         return False
     except Exception as exc:    # a parsing bug must not take every seat's shell down
         _log({"action": "error", "rule": "merge-hold", "error": repr(exc)[:200]})

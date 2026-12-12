@@ -5,9 +5,14 @@
   main or master, in a repository listed in `$CADUCEUS_HOME/merge-hold.txt` (one owner/repo per
   line). Covers `gh pr merge` (and `--auto`), REST merges through `gh api`, curl or a script,
   GraphQL merge, auto-merge and merge-queue mutations (blocked everywhere: a node id does not
-  name its repository), and pushes that the clone's config sends to main. Dry runs pass.
+  name its repository), and pushes that the clone's config sends to main. Dry runs and
+  `--help` pass. Reads the line the way the shell does: comments, redirections, heredocs,
+  command substitution, shell keywords and wrappers, a branch switch earlier in the line,
+  `gh repo set-default`, and commands written in code as argument lists or strings.
   Applies to the operator profile's `--only third-party` hook too. No file, no hold; a file
   that cannot be read holds every repository.
+- Third-party rule: `--repo HOST/OWNER/REPO` and `GH_REPO=HOST/OWNER/REPO` name the
+  repository, not the host (`github.com/OWNER` was read as the repository).
 - `cad exec run --live` exits 1 when the transport cannot run (the hermes binary is not
   found, or every selected item fails at the transport): item lines still print, then one
   `FAILED:` line on stderr names the cause. Empty queue, dry run and mixed outcomes exit 0.

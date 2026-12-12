@@ -100,11 +100,18 @@ because a node id does not say which repository it belongs to. A push counts whe
 its refspec, a matching or wildcard refspec, `--all`, a mirror remote, or the
 clone's own config would update the default branch: the remote is picked the way
 git picks it and judged by its push URL, the destination by `remote.<r>.push` or
-`push.default`. A dry run passes, and so does quoted text in a command that only
-carries text (a comment, a commit message, `echo`), unless that text runs
-something or the line can feed it to a shell (a pipe, here-string, heredoc or
-process substitution). The rule is for an agent that means well, not a
-defence against deliberate evasion. The target is found the same way as above, except that a literal REST
+`push.default`; a branch the line switches to first (`git switch -c`, `gh pr
+checkout`) is the one a later push in it uses. A dry run and `--help` pass. The
+line is read the way the shell reads it: comments and redirections are not
+arguments, shell keywords and wrappers (`then`, `!`, `timeout 60`) may stand
+before a command, what `$(...)` and backticks run is checked wherever it sits,
+and quoted text and heredoc bodies are data unless the line feeds them to a
+shell or interpreter (a pipe, here-string, heredoc, process substitution,
+`sh -c`, `eval`). In code, a command written as an argument list or as a string
+passed to a call (`os.system("gh ...")`) is read as the shell line it stands
+for. The repository a bare `gh pr merge` works on is the one `gh repo
+set-default` chose, else any held remote of the clone. The rule is for an agent
+that means well, not a defence against deliberate evasion. The target is found the same way as above, except that a literal REST
 endpoint wins over `GH_REPO`, plus a held repository written anywhere in a
 script's argv. Opening, editing, commenting on and marking a pull request ready
 all pass. The list lives on the machine, not in this package; no file means no
