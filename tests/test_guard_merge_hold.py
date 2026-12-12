@@ -375,3 +375,50 @@ def test_piped_payload_runs_where_the_line_went(hold, held):
 
 def test_deep_nesting_fails_closed(hold):
     assert guard.merge_hold_violation("echo 'echo hi' | sh", None, _depth=4) is True
+
+
+# ------------------------------------------ review findings (2026-12-12, third pass)
+
+def test_line_continuation(hold):
+    assert blocked(f"gh pr merge 56 \\\n  --repo {HELD} --squash")
+
+
+def test_quoted_body_does_not_name_the_repo(hold, held):
+    assert blocked(f"gh pr merge https://github.com/{HELD}/pull/56 --body 'not --repo abouchard11/other-app'")
+    assert blocked("gh pr merge 56 --body 'see github.com/abouchard11/other-app/pull/3'", cwd=held)
+
+
+def test_repo_flag_beats_gh_repo(hold):
+    assert allowed(f"GH_REPO={HELD} gh pr merge 56 --repo abouchard11/other-app --squash")
+
+
+def test_inherited_gh_repo(hold, monkeypatch):
+    monkeypatch.setenv("GH_REPO", HELD)
+    assert blocked("gh pr merge 56 --squash")
+
+
+def test_source_only_refspec_mapped_by_config(hold, held_feature):
+    git(held_feature, "config", "remote.origin.push", "refs/heads/release:refs/heads/main")
+    assert blocked("git push origin release", cwd=held_feature)
+
+
+def test_refs_wildcard(hold, held_feature):
+    assert blocked("git push origin 'refs/*:refs/*'", cwd=held_feature)
+
+
+def test_one_command_config(hold, tmp_path):
+    d = clone(tmp_path, "fork-checkout", origin="https://github.com/abouchard11/other-app.git")
+    assert blocked(f"git -c remote.origin.pushurl=https://github.com/{HELD}.git push origin main", cwd=d)
+
+
+def test_mirror_any_boolean(hold, held_feature):
+    git(held_feature, "config", "remote.origin.mirror", "yes")
+    assert blocked("git push origin", cwd=held_feature)
+
+
+def test_fetch_get_passes(hold):
+    assert allowed(f"node -e \"fetch('https://api.github.com/repos/{HELD}/pulls/56/merge').then(r => console.log(r.status))\"")
+
+
+def test_disable_auto_passes(hold):
+    assert allowed(f"gh pr merge 56 --repo {HELD} --disable-auto")

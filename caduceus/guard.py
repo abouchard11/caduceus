@@ -23,6 +23,7 @@ or a DIFFERENT model family seat (FINISHER reviews FORGE's request).
 """
 from __future__ import annotations
 
+import contextvars
 import fnmatch
 import hashlib
 import json
@@ -395,6 +396,10 @@ MERGE_HOLD_REASON = (
     "ready to merge, with the head commit, and stop.")
 
 _DEFAULT_BRANCHES = ("main", "master")
+_REPO_OPT = re.compile(r"(?:\s-R\s*|--repo[=\s]+)['\"]?(?:https?://github\.com/|git@github\.com:)?"
+                       r"(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+)")
+_GH_REPO_ENV = re.compile(r"\bGH_REPO=['\"]?(?:https?://github\.com/|git@github\.com:)?"
+                          r"(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+)")
 _CMD_START = (r"(?:^|\$\(|`|\b(?:ba|z)?sh\s+-l?c\s+['\"]|\beval\s+['\"]?"
               r"|\b(?:xargs|env|command|exec|nohup|time|sudo)\s+(?:-\S+\s+)*)")
 _ENV_ASSIGN = r"(?:[A-Za-z_]\w*=(?:'[^']*'|\"[^\"]*\"|\S+)\s+)*"
@@ -460,6 +465,9 @@ def _shell_scan(cmd: str) -> Tuple[str, bool, List[str]]:
                 buf.append(ch)
             out.append(ch)
         elif quote == '"':
+            if ch == "\\" and i + 1 < len(cmd) and cmd[i + 1] == "\n":
+                i += 2                       # removed inside double quotes too
+                continue
             if ch == "\\" and i + 1 < len(cmd):
                 nxt = cmd[i + 1]
                 keep = "_" if nxt in "\"\\" else cmd[i:i + 2]
@@ -475,6 +483,10 @@ def _shell_scan(cmd: str) -> Tuple[str, bool, List[str]]:
                 buf.append(ch)
             out.append(ch)
         else:
+            if ch == "\\" and i + 1 < len(cmd) and cmd[i + 1] == "\n":
+                out.append(" ")              # line continuation: one command
+                i += 2
+                continue
             if ch == "\\" and i + 1 < len(cmd):
                 out.append("_" if cmd[i + 1] in "'\"" else cmd[i:i + 2])
                 i += 2
@@ -534,12 +546,17 @@ def _mentions_held(seg: str, holds) -> bool:
     return any(re.search(r"(?<![\w.-])" + re.escape(h) + r"(?![\w-])", seg, re.I) for h in holds)
 
 
+# `git -c k=v push ...`: the push reads that config, so the guard's own git reads do too.
+_GIT_CFG: "contextvars.ContextVar[Tuple[str, ...]]" = contextvars.ContextVar("merge_hold_git_cfg", default=())
+
+
 def _git_out(directory: Optional[str], *args: str) -> List[str]:
     """Lines of `git -C directory <args>`; empty on any failure."""
     if not directory or not os.path.isdir(directory):
         return []
+    cfg = [x for kv in _GIT_CFG.get() for x in ("-c", kv)]
     try:
-        res = subprocess.run(["git", "-C", directory, *args], capture_output=True, text=True, timeout=3)
+        res = subprocess.run(["git", "-C", directory, *cfg, *args], capture_output=True, text=True, timeout=3)
     except (OSError, subprocess.SubprocessError):
         return []
     return [l.strip() for l in res.stdout.splitlines() if l.strip()] if res.returncode == 0 else []
@@ -571,10 +588,14 @@ def _target_is_held(seg: str, cur: Optional[str], holds, api=None) -> bool:
         return True
     if api is not None and not _placeholder(api.group("owner"), api.group("repo")):
         return _slug(api.group("owner"), api.group("repo")) in holds
-    named = list(_REPO_FLAG.finditer(seg))
-    if named:       # GH_REPO and --repo both given: --repo wins, so any held one counts
-        return any(_slug(n.group("owner"), n.group("repo")) in holds for n in named)
-    url = _GITHUB_URL.search(seg)
+    bare = _QUOTED.sub(lambda q: "''" if re.search(r"\s", q.group(0)) else q.group(0), seg)  # no message text
+    flags = list(_REPO_OPT.finditer(bare))
+    if flags:                                # --repo wins over GH_REPO; the last one counts
+        return _slug(flags[-1].group("owner"), flags[-1].group("repo")) in holds
+    env = _GH_REPO_ENV.search(bare) or _GH_REPO_ENV.search("GH_REPO=" + os.environ.get("GH_REPO", ""))
+    if env:
+        return _slug(env.group("owner"), env.group("repo")) in holds
+    url = _GITHUB_URL.search(bare)
     if url:
         return _slug(url.group("owner"), url.group("repo")) in holds
     return _mentions_held(seg, holds) or _clone_is_held(cur, holds)
@@ -589,7 +610,9 @@ def _is_write_call(seg: str) -> bool:
         return bool(_GH_FIELD.search(seg))
     if re.search(r"\bcurl\b", seg):
         return bool(_CURL_BODY.search(seg))
-    return bool(re.search(r"\b(?:put|post)\b|\bfetch\(", seg, re.I))   # requests.put(...), fetch(...)
+    if re.search(r"\b(?:put|post)\b", seg, re.I):     # requests.put(...), method: "POST"
+        return True
+    return bool(re.search(r"\bfetch\(", seg) and re.search(r"\b(?:method|body)\s*:", seg))
 
 
 def _current_branch(directory: Optional[str]) -> Optional[str]:
@@ -604,15 +627,23 @@ def _hits_default_branch(dst: str, directory: Optional[str]) -> bool:
         return True                          # matching push: every branch both sides have
     if dst == "HEAD":
         dst = _current_branch(directory) or ""
-    dst = dst.removeprefix("refs/heads/")
     if "*" in dst:
-        return any(fnmatch.fnmatchcase(b, dst) for b in _DEFAULT_BRANCHES)
-    return dst in _DEFAULT_BRANCHES
+        return any(fnmatch.fnmatchcase(name, dst) for b in _DEFAULT_BRANCHES
+                   for name in (b, "heads/" + b, "refs/heads/" + b))
+    return dst.removeprefix("refs/").removeprefix("heads/") in _DEFAULT_BRANCHES
 
 
 def _config(directory: Optional[str], key: str) -> Optional[str]:
     out = _git_out(directory, "config", "--get", key)
     return out[0] if out else None
+
+
+def _config_true(directory: Optional[str], key: str) -> bool:
+    return _git_out(directory, "config", "--type=bool", "--get", key) == ["true"]
+
+
+def _full_ref(ref: str) -> str:
+    return ref if ref.startswith("refs/") else "refs/heads/" + ref
 
 
 def _push_remote(directory: Optional[str], branch: Optional[str]) -> str:
@@ -652,6 +683,15 @@ def _push_hits_held(seg: str, cur: Optional[str], holds) -> bool:
     m = _GIT_PUSH.search(seg)
     if not m:
         return False
+    cfg = tuple(v.strip("'\"") for v in re.findall(r"\s-c\s+('[^']*'|\"[^\"]*\"|\S+)", m.group("pre")))
+    token = _GIT_CFG.set(cfg)
+    try:
+        return _push_decision(m, cur, holds)
+    finally:
+        _GIT_CFG.reset(token)
+
+
+def _push_decision(m, cur: Optional[str], holds) -> bool:
     c = _GIT_C.search(m.group("pre"))
     directory = _path(cur, c.group("path")) if c else cur
     try:
@@ -689,7 +729,7 @@ def _push_hits_held(seg: str, cur: Optional[str], holds) -> bool:
         return False
     if flags & _PUSH_ALL:
         return True
-    if remote and (_config(directory, f"remote.{remote}.mirror") or "").lower() == "true":
+    if remote and _config_true(directory, f"remote.{remote}.mirror"):
         return True                          # a mirror remote gets every ref
     refspecs = positional[1:]
     if not refspecs:
@@ -697,6 +737,8 @@ def _push_hits_held(seg: str, cur: Optional[str], holds) -> bool:
             return False                     # tags only
         return any(_hits_default_branch(d, directory)
                    for d in _implicit_destinations(directory, remote, branch))
+    mapped = [c.lstrip("+").partition(":") for c in
+              (_git_out(directory, "config", "--get-all", f"remote.{remote}.push") if remote else [])]
     for spec in refspecs:
         spec = spec.lstrip("+")
         if spec == ":":
@@ -704,6 +746,11 @@ def _push_hits_held(seg: str, cur: Optional[str], holds) -> bool:
         src, colon, dst = spec.partition(":")
         if _hits_default_branch(dst if colon else src, directory):
             return True
+        if not colon:                        # remote.<r>.push may send this source elsewhere
+            name = _full_ref(branch if src == "HEAD" and branch else src)
+            if any(c_colon and fnmatch.fnmatchcase(name, _full_ref(c_src))
+                   and _hits_default_branch(c_dst, directory) for c_src, c_colon, c_dst in mapped):
+                return True
     return False
 
 
@@ -736,7 +783,8 @@ def merge_hold_violation(cmd: str, cwd: Optional[str] = None, _depth: int = 0) -
                    for p in payloads if p.strip() for d in dirs):
                 return True
         for seg, cur in steps:
-            if _GH_PR_MERGE.search(seg) or _GH_PR_MERGE_ARGV.search(seg):
+            if (_GH_PR_MERGE.search(seg) or _GH_PR_MERGE_ARGV.search(seg)) \
+                    and not re.search(r"--disable-auto\b", seg):
                 if _target_is_held(seg, cur, holds):
                     return True
             rest = _REST_MERGE.search(seg)
