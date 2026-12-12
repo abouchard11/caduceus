@@ -371,7 +371,10 @@ def third_party_violation(cmd: str, cwd: Optional[str] = None) -> bool:
 # Reading is never blocked, and neither is opening, editing, commenting on or
 # marking a pull request ready, nor a dry-run push. Quoted text in a command
 # that only carries text (a comment, a commit message, echo) is prose, not a
-# command. A list that exists but cannot be read holds every repository.
+# command, unless it runs something ($(...), backticks) or the command line has
+# a pipe, in which case every quoted string is also checked as a command.
+# Escaped quotes are read the way the shell reads them. A list that exists but
+# cannot be read holds every repository.
 #
 # Not covered: a script that builds the merge URL on one line and sends it on
 # another, and anything done in a browser. Like the third-party rule, this stops
@@ -411,7 +414,60 @@ _QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
 
 
 def _unquote_prose(seg: str) -> str:
-    return _QUOTED.sub("''", seg) if _PROSE_CMD.match(seg) else seg
+    """Blank the quoted text of a text-only command. A double-quoted string
+    that runs something ($(...) or backticks) is kept: the shell runs it."""
+    if not _PROSE_CMD.match(seg):
+        return seg
+    return _QUOTED.sub(lambda m: m.group(0) if m.group(0).startswith('"')
+                       and ("$(" in m.group(0) or "`" in m.group(0)) else "''", seg)
+
+
+def _shell_scan(cmd: str) -> Tuple[str, bool, List[str]]:
+    """Read `cmd` the way the shell reads quotes. Returns the command with
+    escaped quotes and backslashes turned into `_` (so the segment splitter,
+    which knows no escapes, sees the same strings the shell does), whether a
+    pipe joins two commands, and the text of every quoted string."""
+    out: List[str] = []
+    payloads: List[str] = []
+    buf: List[str] = []
+    quote, piped, i = None, False, 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if quote == "'":
+            if ch == "'":
+                payloads.append("".join(buf))
+                buf.clear()
+                quote = None
+            else:
+                buf.append(ch)
+            out.append(ch)
+        elif quote == '"':
+            if ch == "\\" and i + 1 < len(cmd):
+                nxt = cmd[i + 1]
+                keep = "_" if nxt in "\"\\" else cmd[i:i + 2]
+                out.append(keep)
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                payloads.append("".join(buf))
+                buf.clear()
+                quote = None
+            else:
+                buf.append(ch)
+            out.append(ch)
+        else:
+            if ch == "\\" and i + 1 < len(cmd):
+                out.append("_" if cmd[i + 1] in "'\"" else cmd[i:i + 2])
+                i += 2
+                continue
+            if ch in "'\"":
+                quote = ch
+            elif ch == "|" and not cmd.startswith("||", i) and (i == 0 or cmd[i - 1] != "|"):
+                piped = True
+            out.append(ch)
+        i += 1
+    return "".join(out), piped, payloads
 
 
 class _HoldAll(frozenset):
@@ -626,19 +682,27 @@ def _push_hits_held(seg: str, cur: Optional[str], holds) -> bool:
     return False
 
 
-def merge_hold_violation(cmd: str, cwd: Optional[str] = None) -> bool:
+def merge_hold_violation(cmd: str, cwd: Optional[str] = None, _nested: bool = False) -> bool:
     """True when `cmd` merges a pull request, or pushes to the default branch,
     in a repository on the merge-hold list. Follows `cd` through the command."""
     try:
         holds = merge_hold_repos()
         if not holds:
             return False
+        norm, piped, payloads = _shell_scan(cmd)
         start = cwd if cwd and os.path.isabs(cwd) else None
-        steps = [(_unquote_prose(seg), cur) for seg, cur in _walk(cmd, start)[0]]
+        raw = _walk(norm, start)[0]
+        # Quoted text is prose only in a text-only command whose output goes nowhere:
+        # with a pipe, a quoted string may be what the next command runs.
+        steps = raw if piped else [(_unquote_prose(seg), cur) for seg, cur in raw]
         text = "\n".join(seg for seg, _ in steps)
-        if _GQL_MERGE.search(text) and ("api.github.com/graphql" in text
+        # The mutation may sit anywhere (a file written first, stdin); the call must not be prose.
+        if _GQL_MERGE.search(norm) and ("api.github.com/graphql" in text
                                         or any(_GH_API_GRAPHQL.search(seg) for seg, _ in steps)):
             return True
+        if piped and not _nested:
+            if any(merge_hold_violation(p, cwd, _nested=True) for p in payloads if p.strip()):
+                return True
         for seg, cur in steps:
             if _GH_PR_MERGE.search(seg) or _GH_PR_MERGE_ARGV.search(seg):
                 if _target_is_held(seg, cur, holds):

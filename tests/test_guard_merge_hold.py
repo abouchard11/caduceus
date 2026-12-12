@@ -336,3 +336,22 @@ def test_js_fetch_with_method_in_a_variable(hold):
 
 def test_prose_with_escaped_quotes_passes(hold, held):
     assert allowed('gh pr comment 56 --body "say \\"hi\\" then run git push origin main"', cwd=held)
+
+
+# ----------------------------------- security review (2026-12-12): prose is not a hiding place
+
+@pytest.mark.parametrize("cmd", [
+    f'echo "$(gh pr merge 56 --repo {HELD} --squash)"',
+    f'gh pr comment 56 --repo {HELD} --body "merged: `gh pr merge 56 --repo {HELD}`"',
+    f"echo 'gh pr merge 56 --repo {HELD}' | sh",
+    "echo '{\"query\": \"mutation { mergePullRequest(input: {pullRequestId: \\\"PR_x\\\"}) { clientMutationId } }\"}' | gh api graphql --input -",
+    "echo 'mutation { mergePullRequest(input: {pullRequestId: \"PR_x\"}) { clientMutationId } }' > q.graphql && gh api graphql -F query=@q.graphql",
+    f"echo \\'x && gh pr merge 56 --repo {HELD} && echo \\'",
+    f'echo "\\"" && gh pr merge 56 --repo {HELD}',
+])
+def test_prose_cannot_hide_a_merge(hold, cmd):
+    assert blocked(cmd)
+
+
+def test_piped_push_payload(hold, held):
+    assert blocked("printf '%s\\n' 'git push origin main' | bash", cwd=held)
