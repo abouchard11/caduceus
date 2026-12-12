@@ -97,9 +97,11 @@ a pull request or push to `main` or `master`. That covers `gh pr merge` (with
 `--auto` too), REST merges through `gh api`, curl or a script, and GraphQL merge,
 auto-merge and merge-queue mutations, which are blocked in every repository
 because a node id does not say which repository it belongs to. A push counts when
-its refspec, a matching or wildcard refspec, `--all`, or the clone's own config
-(`remote.<r>.push`, the branch's upstream) would update the default branch; a dry
-run passes. The target is found the same way as above, except that a literal REST
+its refspec, a matching or wildcard refspec, `--all`, a mirror remote, or the
+clone's own config would update the default branch: the remote is picked the way
+git picks it and judged by its push URL, the destination by `remote.<r>.push` or
+`push.default`. A dry run passes, and so does quoted text in a command that only
+carries text (a comment, a commit message, `echo`). The target is found the same way as above, except that a literal REST
 endpoint wins over `GH_REPO`, plus a held repository written anywhere in a
 script's argv. Opening, editing, commenting on and marking a pull request ready
 all pass. The list lives on the machine, not in this package; no file means no

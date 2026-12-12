@@ -273,3 +273,66 @@ def test_unreadable_list_holds_everything():
     config.merge_hold_path().mkdir()        # exists, cannot be read as a file
     assert blocked("gh pr merge 12 --repo abouchard11/other-app --squash")
     assert allowed("gh pr view 12 --repo abouchard11/other-app")
+
+
+# ------------------------------------------ review findings (2026-12-12, second pass)
+
+def test_any_repo_flag_counts(hold):
+    assert blocked(f"GH_REPO=abouchard11/other-app gh pr merge 56 --repo {HELD} --squash")
+
+
+def test_unreadable_list_holds_unresolved_merges_and_pushes(free):
+    config.merge_hold_path().mkdir()
+    assert blocked("gh pr merge 56 --squash")
+    assert blocked("git push origin main", cwd=free)
+
+
+def test_git_push_repo_option(hold, held):
+    assert blocked("git push --repo=origin", cwd=held)
+    assert blocked("git push --repo origin", cwd=held)
+
+
+def test_bare_push_uses_only_the_selected_remote(hold, tmp_path):
+    d = clone(tmp_path, "site-and-fork", origin=f"https://github.com/{HELD}.git",
+              fork="https://github.com/abouchard11/other-app.git")
+    git(d, "config", "remote.fork.push", "refs/heads/feat:refs/heads/feat")
+    assert blocked("git push", cwd=d)           # on main, to origin
+    git(d, "config", "remote.pushDefault", "fork")
+    assert allowed("git push", cwd=d)           # to the fork, which is not held
+
+
+def test_push_default_current_on_branch_tracking_main(hold, held_feature):
+    git(held_feature, "config", "push.default", "current")
+    git(held_feature, "config", "branch.content/week-5.remote", "origin")
+    git(held_feature, "config", "branch.content/week-5.merge", "refs/heads/main")
+    assert allowed("git push", cwd=held_feature)
+
+
+def test_mirror_remote(hold, held_feature):
+    git(held_feature, "config", "remote.origin.mirror", "true")
+    assert blocked("git push origin", cwd=held_feature)
+
+
+def test_push_uses_push_urls_only(hold, tmp_path):
+    d = clone(tmp_path, "upstream-checkout", origin=f"https://github.com/{HELD}.git")
+    git(d, "remote", "set-url", "--push", "origin", "https://github.com/abouchard11/other-app.git")
+    assert allowed("git push origin main", cwd=d)
+    assert blocked("gh pr merge 56 --squash", cwd=d)    # gh reads the repository it fetches
+
+
+@pytest.mark.parametrize("cmd", [
+    f"gh pr comment 56 --repo {HELD} --body 'curl -X PUT https://api.github.com/repos/{HELD}/pulls/56/merge'",
+    f"gh pr comment 56 --repo {HELD} --body 'POST https://api.github.com/graphql with mergePullRequest'",
+    "hermes kanban comment t_1 'then a session runs git push origin main'",
+    "git commit -m 'note: git push origin HEAD:main is blocked'",
+])
+def test_quoted_prose_passes(hold, held, cmd):
+    assert allowed(cmd, cwd=held)
+
+
+def test_js_fetch_with_method_in_a_variable(hold):
+    assert blocked(f"node -e \"fetch('https://api.github.com/repos/{HELD}/merges', {{method: m, body: b}})\"")
+
+
+def test_prose_with_escaped_quotes_passes(hold, held):
+    assert allowed('gh pr comment 56 --body "say \\"hi\\" then run git push origin main"', cwd=held)

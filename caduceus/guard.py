@@ -361,14 +361,17 @@ def third_party_violation(cmd: str, cwd: Optional[str] = None) -> bool:
 # What is blocked, for a held repository: `gh pr merge` (including --auto), a
 # REST merge (PUT .../pulls/<n>/merge, POST .../merges) through `gh api`, curl
 # or a script, and a `git push` that can update main or master: by refspec,
-# HEAD, a matching or wildcard refspec, --all or --mirror, or a push with no
-# refspec when the clone's config sends it there (remote.<r>.push, the branch's
-# upstream). A GraphQL merge, auto-merge or merge-queue mutation sent through
+# HEAD, a matching or wildcard refspec, --all, --mirror or a mirror remote, or a
+# push with no refspec when the clone's config sends it there: the remote is
+# picked the way git picks it (pushRemote, pushDefault, the branch's remote,
+# origin) and judged by its push URL; the destination by remote.<r>.push or
+# push.default. A GraphQL merge, auto-merge or merge-queue mutation sent through
 # `gh api graphql` or to api.github.com/graphql is blocked whatever the
 # repository, because a node id does not say which repository it belongs to.
 # Reading is never blocked, and neither is opening, editing, commenting on or
-# marking a pull request ready, nor a dry-run push. A list that exists but
-# cannot be read holds every repository.
+# marking a pull request ready, nor a dry-run push. Quoted text in a command
+# that only carries text (a comment, a commit message, echo) is prose, not a
+# command. A list that exists but cannot be read holds every repository.
 #
 # Not covered: a script that builds the merge URL on one line and sends it on
 # another, and anything done in a browser. Like the third-party rule, this stops
@@ -400,6 +403,15 @@ _GQL_MERGE = re.compile(
 _GH_API_GRAPHQL = re.compile(_CMD_START + r"\s*" + _ENV_ASSIGN + r"(?:\S*/)?gh\s+api\b.*\bgraphql\b")
 _PUSH_ALL = {"--all", "--mirror", "--branches"}
 _DRY_RUN = re.compile(r"--dry-run|-[a-zA-Z]*n[a-zA-Z]*")
+# Commands that only carry text: what is quoted in them is prose, not something run.
+_PROSE_CMD = re.compile(
+    r"^" + _ENV_ASSIGN + r"(?:\S*/)?(?:gh\s+(?:pr|issue)\s+(?:comment|create|edit|review|close|reopen)"
+    r"|gh\s+release\s+(?:create|edit)|hermes\s+(?:kanban|send)\b|git\s+(?:commit|tag)|echo|printf)\b")
+_QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
+
+
+def _unquote_prose(seg: str) -> str:
+    return _QUOTED.sub("''", seg) if _PROSE_CMD.match(seg) else seg
 
 
 class _HoldAll(frozenset):
@@ -452,12 +464,14 @@ def _git_out(directory: Optional[str], *args: str) -> List[str]:
     return [l.strip() for l in res.stdout.splitlines() if l.strip()] if res.returncode == 0 else []
 
 
-def _remote_slugs(directory: Optional[str]) -> Dict[str, set]:
-    """Every GitHub repository each remote fetches from or pushes to."""
+def _remote_slugs(directory: Optional[str], push_only: bool = False) -> Dict[str, set]:
+    """GitHub repositories of each remote: fetch and push URLs, or push URLs only."""
     found: Dict[str, set] = {}
     for line in _git_out(directory, "remote", "-v"):
         parts = line.split()
-        m = _GITHUB_URL.search(parts[1]) if len(parts) >= 2 else None
+        if len(parts) < 2 or (push_only and parts[-1] != "(push)"):
+            continue
+        m = _GITHUB_URL.search(parts[1])
         if m:
             found.setdefault(parts[0], set()).add(_slug(m.group("owner"), m.group("repo")))
     return found
@@ -470,12 +484,15 @@ def _clone_is_held(directory: Optional[str], holds) -> bool:
 def _target_is_held(seg: str, cur: Optional[str], holds, api=None) -> bool:
     """A literal REST endpoint wins (gh fills GH_REPO only into {owner}/{repo});
     then a repository named by --repo, GH_REPO or a URL; then a held repository
-    written anywhere in the command (a script's argv); then the clone it runs in."""
+    written anywhere in the command (a script's argv); then the clone it runs in.
+    When the list cannot be read, every merge is held."""
+    if isinstance(holds, _HoldAll):
+        return True
     if api is not None and not _placeholder(api.group("owner"), api.group("repo")):
         return _slug(api.group("owner"), api.group("repo")) in holds
-    named = _REPO_FLAG.search(seg)
-    if named:
-        return _slug(named.group("owner"), named.group("repo")) in holds
+    named = list(_REPO_FLAG.finditer(seg))
+    if named:       # GH_REPO and --repo both given: --repo wins, so any held one counts
+        return any(_slug(n.group("owner"), n.group("repo")) in holds for n in named)
     url = _GITHUB_URL.search(seg)
     if url:
         return _slug(url.group("owner"), url.group("repo")) in holds
@@ -491,7 +508,7 @@ def _is_write_call(seg: str) -> bool:
         return bool(_GH_FIELD.search(seg))
     if re.search(r"\bcurl\b", seg):
         return bool(_CURL_BODY.search(seg))
-    return bool(re.search(r"\b(?:put|post)\b", seg, re.I))     # requests.put(...) in a script
+    return bool(re.search(r"\b(?:put|post)\b|\bfetch\(", seg, re.I))   # requests.put(...), fetch(...)
 
 
 def _current_branch(directory: Optional[str]) -> Optional[str]:
@@ -512,22 +529,42 @@ def _hits_default_branch(dst: str, directory: Optional[str]) -> bool:
     return dst in _DEFAULT_BRANCHES
 
 
-def _implicit_destinations(directory: Optional[str], remote: Optional[str]) -> List[str]:
-    """Where a push with no refspec can land, read from the clone's config: the
-    remote's configured push refspecs, else the current branch and its upstream
-    (push.default upstream sends a feature branch to the branch it tracks)."""
-    remotes = [remote] if remote else list(_remote_slugs(directory))
-    configured = [spec for r in remotes
-                  for spec in _git_out(directory, "config", "--get-all", f"remote.{r}.push")]
-    if configured:
-        return [spec.lstrip("+").partition(":")[2] if ":" in spec else spec.lstrip("+")
-                for spec in configured]
-    branch = _current_branch(directory)
+def _config(directory: Optional[str], key: str) -> Optional[str]:
+    out = _git_out(directory, "config", "--get", key)
+    return out[0] if out else None
+
+
+def _push_remote(directory: Optional[str], branch: Optional[str]) -> str:
+    """The remote a push with none named goes to, the way git picks it."""
+    keys = ([f"branch.{branch}.pushRemote"] if branch else []) + ["remote.pushDefault"] \
+        + ([f"branch.{branch}.remote"] if branch else [])
+    for key in keys:
+        value = _config(directory, key)
+        if value:
+            return value
+    return "origin"
+
+
+def _implicit_destinations(directory: Optional[str], remote: Optional[str],
+                           branch: Optional[str]) -> List[str]:
+    """Where a push with no refspec lands: the remote's configured push
+    refspecs, else what push.default makes of the current branch."""
+    if remote:
+        configured = _git_out(directory, "config", "--get-all", f"remote.{remote}.push")
+        if configured:
+            return [spec.lstrip("+").partition(":")[2] if ":" in spec else spec.lstrip("+")
+                    for spec in configured]
     if branch is None:
         return []
-    if _git_out(directory, "config", "--get", "push.default") == ["matching"]:
+    mode = (_config(directory, "push.default") or "simple").lower()
+    if mode == "nothing":
+        return []
+    if mode == "matching":
         return [":"]
-    return [branch] + _git_out(directory, "config", "--get", f"branch.{branch}.merge")
+    if mode in ("upstream", "tracking"):
+        merge = _config(directory, f"branch.{branch}.merge")
+        return [merge] if merge else []
+    return [branch]                          # current, simple
 
 
 def _push_hits_held(seg: str, cur: Optional[str], holds) -> bool:
@@ -540,37 +577,45 @@ def _push_hits_held(seg: str, cur: Optional[str], holds) -> bool:
         tokens = shlex.split(m.group("post"))
     except ValueError:
         tokens = m.group("post").split()
-    positional, flags, skip = [], set(), False
+    positional, flags, repo_opt, pending = [], set(), None, None
     for tok in tokens:
-        if skip:
-            skip = False
+        if pending:
+            if pending == "--repo":
+                repo_opt = tok
+            pending = None
         elif tok in _PUSH_VALUE_FLAGS:
-            skip = True
+            pending = tok
         elif tok.startswith("-"):
-            flags.add(tok.split("=", 1)[0])
+            name, eq, value = tok.partition("=")
+            flags.add(name)
+            if name == "--repo" and eq:
+                repo_opt = value
         else:
             positional.append(tok)
     if any(_DRY_RUN.fullmatch(f) for f in flags):
         return False                         # updates no ref
-    remotes = _remote_slugs(directory)
-    target = positional[0] if positional else None
-    url = _GITHUB_URL.search(target) if target else None
-    if url:
+    branch = _current_branch(directory)
+    target = positional[0] if positional else (repo_opt or _push_remote(directory, branch))
+    url = _GITHUB_URL.search(target)
+    remote = None if url else target
+    if isinstance(holds, _HoldAll):
+        held = True
+    elif url:
         held = _slug(url.group("owner"), url.group("repo")) in holds
-    elif target is not None:
-        held = any(s in holds for s in remotes.get(target, ()))
-    else:   # no remote named: pushRemote, pushDefault or upstream decide; any held remote counts
-        held = any(s in holds for slugs in remotes.values() for s in slugs)
+    else:
+        held = any(s in holds for s in _remote_slugs(directory, push_only=True).get(remote, ()))
     if not held:
         return False
     if flags & _PUSH_ALL:
         return True
+    if remote and (_config(directory, f"remote.{remote}.mirror") or "").lower() == "true":
+        return True                          # a mirror remote gets every ref
     refspecs = positional[1:]
     if not refspecs:
         if "--tags" in flags:
             return False                     # tags only
-        refspecs = _implicit_destinations(directory, target if not url else None)
-        return any(_hits_default_branch(d, directory) for d in refspecs)
+        return any(_hits_default_branch(d, directory)
+                   for d in _implicit_destinations(directory, remote, branch))
     for spec in refspecs:
         spec = spec.lstrip("+")
         if spec == ":":
@@ -589,9 +634,10 @@ def merge_hold_violation(cmd: str, cwd: Optional[str] = None) -> bool:
         if not holds:
             return False
         start = cwd if cwd and os.path.isabs(cwd) else None
-        steps = _walk(cmd, start)[0]
-        if _GQL_MERGE.search(cmd) and ("api.github.com/graphql" in cmd
-                                       or any(_GH_API_GRAPHQL.search(seg) for seg, _ in steps)):
+        steps = [(_unquote_prose(seg), cur) for seg, cur in _walk(cmd, start)[0]]
+        text = "\n".join(seg for seg, _ in steps)
+        if _GQL_MERGE.search(text) and ("api.github.com/graphql" in text
+                                        or any(_GH_API_GRAPHQL.search(seg) for seg, _ in steps)):
             return True
         for seg, cur in steps:
             if _GH_PR_MERGE.search(seg) or _GH_PR_MERGE_ARGV.search(seg):
