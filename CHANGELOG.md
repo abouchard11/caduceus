@@ -1,16 +1,25 @@
 # Changelog
 
 ## Unreleased
-- Guard rule `merge-hold` (CRITICAL, no token): a seat cannot merge a pull request, or push to
-  main or master, in a repository listed in `$CADUCEUS_HOME/merge-hold.txt` (one owner/repo per
-  line). Covers `gh pr merge` (and `--auto`), REST merges through `gh api`, curl or a script,
-  GraphQL merge, auto-merge and merge-queue mutations (blocked everywhere: a node id does not
-  name its repository), and pushes that the clone's config sends to main. Dry runs and
-  `--help` pass. Reads the line the way the shell does: comments, redirections, heredocs,
-  command substitution, shell keywords and wrappers, a branch switch earlier in the line,
-  `gh repo set-default`, and commands written in code as argument lists or strings.
-  Applies to the operator profile's `--only third-party` hook too. No file, no hold; a file
-  that cannot be read holds every repository.
+- Merge hold: Hermes cannot merge a pull request, or push to main or master, in a repository
+  listed in `$CADUCEUS_HOME/merge-hold.txt` (one owner/repo per line; no file, no hold; a file
+  that cannot be read holds every repository).
+  - `cad shim install [--write]` writes `gh` and `git` shims to `$CADUCEUS_HOME/shims` and puts
+    them first on Hermes's PATH: last in every profile's `terminal.shell_init_files` (terminal
+    commands run in a login shell that rebuilds PATH) and in the gateway's launchd PATH
+    (code_execution). `cad shim status` and `cad doctor` check each place.
+  - The shims judge the real arguments. A push in a clone of a held repository is checked by
+    git itself (`git push --dry-run --porcelain`, same arguments): it stops when a ref it would
+    change is main, master or a remote's HEAD branch. `gh pr merge` asks `gh pr view` which pull
+    request it means. `gh api` REST merges and default-branch writes, and GraphQL merge or ref
+    mutations whose nodes resolve to a held repository (or do not resolve), stop. git and gh
+    aliases are expanded first. Anything else runs the real binary straight away; git skips
+    Python for every builtin that cannot push.
+  - Guard rule `merge-hold` (CRITICAL) stops what never reaches gh or git by name: curl or a
+    script calling the REST merge or default-branch endpoints, a GraphQL merge sent straight to
+    api.github.com, and, in a held clone, a push or merge through the full path to gh or git, a
+    PATH or exec-path override, or `env -i`. Applies to the operator profile's
+    `--only third-party` hook too.
 - Third-party rule: `--repo HOST/OWNER/REPO` and `GH_REPO=HOST/OWNER/REPO` name the
   repository, not the host (`github.com/OWNER` was read as the repository).
 - `cad exec run --live` exits 1 when the transport cannot run (the hermes binary is not
