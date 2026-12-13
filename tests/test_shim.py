@@ -357,6 +357,61 @@ def test_api_placeholders_are_filled_by_gh(hold, env, tmp_path):
     assert gh_verdict(args, tmp_path, env, FAKE_GH_DEFAULT=FREE) == A
 
 
+def test_api_colon_placeholders_are_filled_too(hold, env, tmp_path):
+    """gh still accepts the older :owner/:repo form."""
+    args = ["api", "-X", "PUT", "repos/:owner/:repo/pulls/56/merge"]
+    assert gh_verdict(args, tmp_path, env, FAKE_GH_DEFAULT=HELD) == B
+    assert gh_verdict(args, tmp_path, env, FAKE_GH_DEFAULT=FREE) == A
+
+
+CONTENTS = ["api", "-X", "PUT", f"repos/{HELD}/contents/a.md", "-f", "content=eA=="]
+
+
+@pytest.mark.parametrize("args", [
+    ["api", "-X", "PATCH", f"repos/{HELD}/git/refs/heads/{{branch}}", "-f", "sha=abc"],
+    ["api", "-X", "PATCH", f"repos/{HELD}/git/refs/heads/:branch", "-f", "sha=abc"],
+    CONTENTS + ["-F", "branch={branch}"],
+    CONTENTS + ["-F", "branch=:branch"],
+])
+def test_api_branch_placeholder_is_the_current_branch(hold, held, env, tmp_path, args):
+    assert gh_verdict(args, held, env) == B  # on main
+    run(GIT, "-C", held, "switch", "-q", "-c", "feature", env=env)
+    assert gh_verdict(args, held, env) == A
+    assert gh_verdict(args, tmp_path, env) == B  # no clone: cannot tell
+
+
+def test_api_raw_field_is_not_expanded(hold, held, env):
+    assert gh_verdict(CONTENTS + ["-f", "branch={branch}"], held, env) == A
+
+
+def test_api_branch_read_from_a_file(hold, env, tmp_path):
+    (tmp_path / "main.txt").write_text("main\n")
+    (tmp_path / "feature.txt").write_text("feature")
+    assert gh_verdict(CONTENTS + ["-F", "branch=@main.txt"], tmp_path, env) == B
+    assert gh_verdict(CONTENTS + ["-F", "branch=@feature.txt"], tmp_path, env) == A
+    assert gh_verdict(CONTENTS + ["-F", "branch=@-"], tmp_path, env) == B
+    assert gh_verdict(CONTENTS + ["-F", "branch=@missing.txt"], tmp_path, env) == B
+
+
+@pytest.mark.parametrize("args", [
+    ["api", "-X", "PATCH", f"repos/{HELD}/git/refs/heads/ma%69n", "-f", "sha=abc"],
+    ["api", "-X", "PATCH", f"repos/{HELD}/git/refs%2Fheads%2Fmain", "-f", "sha=abc"],
+    ["api", "-X", "PUT", f"repos/{HELD.replace('/', '%2F')}/pulls/56/merge"],
+    CONTENTS + ["-f", "branch=refs/heads/main"],
+])
+def test_api_other_spellings_of_main(hold, env, tmp_path, args):
+    assert gh_verdict(args, tmp_path, env) == B
+
+
+def test_api_input_body_decides_the_branch(hold, env, tmp_path):
+    """With --input, gh sends -f fields as the query string, not in the body."""
+    (tmp_path / "none.json").write_text('{"message": "x"}')
+    (tmp_path / "feature.json").write_text('{"message": "x", "branch": "feature"}')
+    put = ["api", "-X", "PUT", f"repos/{HELD}/contents/a.md"]
+    assert gh_verdict(put + ["--input", "none.json", "-f", "branch=feature"], tmp_path, env) == B
+    assert gh_verdict(put + ["--input", "feature.json"], tmp_path, env) == A
+
+
 MUTATION = 'mutation { mergePullRequest(input:{pullRequestId:"PR_kwDOabc123456"}) { clientMutationId } }'
 
 

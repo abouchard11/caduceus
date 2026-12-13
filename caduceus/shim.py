@@ -27,7 +27,8 @@ How a command is judged, with the arguments exactly as the shell passed them:
 - gh api. A write to a REST endpoint that merges or moves the default branch of a held
   repository is stopped: PUT pulls/N/merge, POST merges, a write to
   git/refs/heads/ or PUT or DELETE contents/ on main, master or the default branch gh
-  repo view names. gh fills in {owner}/{repo}. A
+  repo view names. Arguments are read the way gh reads them: {owner}, {repo}, {branch}
+  and the older :owner form, @file fields, and an --input body over any fields. A
   GraphQL mutation that merges, enables auto-merge, queues, or writes a commit or ref
   is stopped when a node or repository it names is held, or when gh cannot say.
 - git and gh aliases are expanded first.
@@ -47,6 +48,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
+from urllib.parse import unquote
 
 from . import config, mergehold
 
@@ -100,6 +102,7 @@ _GQL_WRITE = re.compile(r"\bmutation\b[\s\S]*?\b(?:mergePullRequest|enablePullRe
 _GQL_NAME = re.compile(r"repositoryNameWithOwner\W*([\w.-]+/[\w.-]+)")
 _NODE_ID = re.compile(r"\b[A-Z]{1,4}_[A-Za-z0-9_-]{8,}\b")
 _REST_REPO = re.compile(r"^repos/(?P<owner>[^/]+)/(?P<repo>[^/]+)/(?P<rest>.+)$")
+_OLD_PLACEHOLDER = re.compile(r":(owner|repo|branch)\b")  # gh still fills these in
 _PR_URL = re.compile(r"/(?P<owner>[^/]+)/(?P<repo>[^/]+)/pull/\d+")
 
 
@@ -402,13 +405,39 @@ def _judge_pr_merge(real: str, args: List[str], tokens: List[str], cwd: str,
     return ALLOW, ""
 
 
-def _field_values(vals: Dict[str, List[str]]) -> List[Tuple[str, str]]:
-    out = []
-    for flag in ("--raw-field", "--field"):
-        for v in vals.get(flag, []):
-            key, _, value = v.partition("=")
-            out.append((key, value))
-    return out
+def _current_branch(cwd: str, env: Dict[str, str]) -> Optional[str]:
+    git = next_on_path("git", env)
+    if not git:
+        return None
+    try:
+        res = _run([git, "symbolic-ref", "--short", "HEAD"], cwd, _quiet_env(env), 10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (res.stdout.strip() or None) if res.returncode == 0 else None
+
+
+def _fill_branch(text: str, cwd: str, env: Dict[str, str]) -> Optional[str]:
+    """`text` with gh's {branch} filled in; None when there is no current branch to use."""
+    if "{branch}" not in text:
+        return text
+    current = _current_branch(cwd, env)
+    return None if current is None else text.replace("{branch}", current)
+
+
+def _branch_field(vals: Dict[str, List[str]], cwd: str, env: Dict[str, str]) -> Optional[str]:
+    """The `branch` the request body names, read the way gh reads it: --raw-field is literal,
+    --field takes @file and placeholders. None when it names none, or none we can read."""
+    for v in vals.get("--raw-field", []):
+        key, _, value = v.partition("=")
+        if key == "branch":
+            return value
+    for v in vals.get("--field", []):
+        key, _, value = v.partition("=")
+        if key == "branch":
+            if value.startswith("@"):
+                return _read_arg_file(value[1:], cwd)
+            return _fill_branch(_OLD_PLACEHOLDER.sub(r"{\1}", value), cwd, env)
+    return None
 
 
 def _read_arg_file(value: str, cwd: str) -> Optional[str]:
@@ -426,7 +455,7 @@ def _judge_api(real: str, tokens: List[str], cwd: str, env: Dict[str, str], held
     if bare & _HELP or not pos:
         return ALLOW, ""
     endpoint = pos[0]
-    fields = _field_values(vals)
+    fields = vals.get("--raw-field", []) + vals.get("--field", [])
     inputs = vals.get("--input", [])
     method = (vals["--method"][-1].upper() if vals.get("--method")
               else "POST" if fields or inputs else "GET")
@@ -437,10 +466,11 @@ def _judge_api(real: str, tokens: List[str], cwd: str, env: Dict[str, str], held
     path = re.sub(r"^https?://[^/]+/", "", endpoint).lstrip("/").split("?", 1)[0]
     if path.startswith("api/v3/"):
         path = path[len("api/v3/"):]
+    path = unquote(_OLD_PLACEHOLDER.sub(r"{\1}", path))  # GitHub decodes ma%69n to main
     m = _REST_REPO.match(path)
     if not m:
         return ALLOW, ""
-    what, branch = _rest_write(m["rest"], method, fields, inputs, cwd)
+    what, branch = _rest_write(m["rest"], method, vals, cwd, env)
     if what is None:
         return ALLOW, ""
     owner, repo = m["owner"], m["repo"]
@@ -481,8 +511,19 @@ def _default_branch(real: str, slug: str, cwd: str, env: Dict[str, str]) -> Opti
     return (res.stdout.strip() or None) if res.returncode == 0 else None
 
 
-def _rest_write(rest: str, method: str, fields, inputs,
-                cwd: str) -> Tuple[Optional[str], Optional[str]]:
+def _body_branch(value: str, cwd: str) -> Optional[str]:
+    """The branch a JSON --input body names; None when it names none or cannot be read."""
+    body = _read_arg_file(value, cwd)
+    try:
+        data = json.loads(body) if body else None
+    except ValueError:
+        return None
+    branch = data.get("branch") if isinstance(data, dict) else None
+    return branch if isinstance(branch, str) else None
+
+
+def _rest_write(rest: str, method: str, vals: Dict[str, List[str]], cwd: str,
+                env: Dict[str, str]) -> Tuple[Optional[str], Optional[str]]:
     """(what the call would do, the branch it names). No branch: it stops whatever the branch."""
     rest = rest.rstrip("/")
     if re.fullmatch(r"pulls/\d+/merge", rest) and method == "PUT":
@@ -491,19 +532,14 @@ def _rest_write(rest: str, method: str, fields, inputs,
         return "merge a branch", None
     m = re.fullmatch(r"git/refs/heads/(.+)", rest)
     if m:
-        return f"move or delete {m.group(1)}", m.group(1)
+        branch = _fill_branch(m.group(1), cwd, env)
+        return f"move or delete {branch or m.group(1)}", branch
     if rest.startswith("contents/") and method in ("PUT", "DELETE"):
-        branch = next((v for k, v in fields if k == "branch"), None)
-        for value in inputs:
-            body = _read_arg_file(value, cwd)
-            try:
-                data = json.loads(body) if body else None
-            except ValueError:
-                data = None
-            if isinstance(data, dict) and isinstance(data.get("branch"), str):
-                branch = data["branch"]
-            elif data is None:
-                branch = None  # an unreadable body may name any branch
+        inputs = vals.get("--input", [])
+        # With --input the file is the whole body, and gh moves the fields to the query string.
+        branch = _body_branch(inputs[-1], cwd) if inputs else _branch_field(vals, cwd, env)
+        if branch is not None:
+            branch = re.sub(r"^refs/heads/", "", branch.strip()) or None
         return "commit to the default branch", branch
     return None, None
 
