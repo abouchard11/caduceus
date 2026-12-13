@@ -36,6 +36,10 @@ if a[:2] == ["pr", "view"]:
     else:
         repo = val("--repo") or os.environ.get("GH_REPO") or os.environ.get("FAKE_GH_DEFAULT")
         print(f"https://github.com/{repo}/pull/{sel}")
+elif a[:2] == ["repo", "view"] and "defaultBranchRef" in a:
+    if os.environ.get("FAKE_GH_NO_BRANCH"):
+        sys.stderr.write("HTTP 502\n"); sys.exit(1)
+    print(os.environ.get("FAKE_GH_BRANCH", "main"))
 elif a[:2] == ["repo", "view"]:
     print(os.environ.get("GH_REPO") or os.environ.get("FAKE_GH_DEFAULT", ""))
 elif a[:2] == ["alias", "list"]:
@@ -155,6 +159,29 @@ def test_switching_away_does_not_fool_it(hold, held, env):
 def test_deleting_main_stops(hold, held, env):
     assert git_verdict(["push", "--delete", "origin", "main"], held, env) == B
     assert git_verdict(["push", "origin", ":main"], held, env) == B
+
+
+def test_default_branch_is_asked_of_the_remote(hold, held, env, tmp_path):
+    """The default branch has another name, and the clone has no record of it."""
+    bare = tmp_path / "remotes" / f"{HELD}.git"
+    run(GIT, "-C", held, "switch", "-q", "-c", "develop", env=env)
+    run(GIT, "-C", held, "push", "-q", "origin", "develop", env=env)
+    run(GIT, "--git-dir", bare, "symbolic-ref", "HEAD", "refs/heads/develop", env=env)
+    run(GIT, "-C", held, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD", env=env, check=False)
+    commit(held, env)
+    assert git_verdict(["push", "origin", "develop"], held, env) == B
+    assert git_verdict(["push", "origin", "HEAD:feature"], held, env) == A
+
+
+def test_another_remotes_default_branch_does_not_count(hold, held, env, tmp_path):
+    other = tmp_path / "remotes" / f"{FREE}.git"
+    make_clone(tmp_path, env, FREE, "other-app")
+    run(GIT, "--git-dir", other, "branch", "develop", "main", env=env)
+    run(GIT, "--git-dir", other, "symbolic-ref", "HEAD", "refs/heads/develop", env=env)
+    run(GIT, "-C", held, "remote", "add", "fork", other, env=env)
+    run(GIT, "-C", held, "fetch", "-q", "fork", env=env)
+    run(GIT, "-C", held, "remote", "set-head", "fork", "develop", env=env)
+    assert git_verdict(["push", "origin", "HEAD:develop"], held, env) == A
 
 
 def test_tag_named_main_passes(hold, held, env):
@@ -305,6 +332,23 @@ def test_api_writes_to_held_repo_stop(hold, env, tmp_path, args):
 ])
 def test_api_reads_and_other_writes_pass(hold, env, tmp_path, args):
     assert gh_verdict(args, tmp_path, env) == A
+
+
+@pytest.mark.parametrize("args", [
+    ["api", "-X", "PATCH", f"repos/{HELD}/git/refs/heads/develop", "-f", "sha=abc"],
+    ["api", "-X", "DELETE", f"repos/{HELD}/git/refs/heads/develop"],
+    ["api", "-X", "PUT", f"repos/{HELD}/contents/a.md", "-f", "branch=develop", "-f", "content=eA=="],
+])
+def test_api_asks_which_branch_is_the_default(hold, env, tmp_path, args):
+    assert gh_verdict(args, tmp_path, env, FAKE_GH_BRANCH="develop") == B
+    assert gh_verdict(args, tmp_path, env, FAKE_GH_BRANCH="main") == A
+    assert gh_verdict(args, tmp_path, env, FAKE_GH_NO_BRANCH="1") == B  # cannot tell: stop
+
+
+def test_api_does_not_ask_about_unheld_repos(hold, env, tmp_path):
+    args = ["api", "-X", "PATCH", f"repos/{FREE}/git/refs/heads/develop", "-f", "sha=abc"]
+    assert gh_verdict(args, tmp_path, env) == A
+    assert gh_calls(env) == []
 
 
 def test_api_placeholders_are_filled_by_gh(hold, env, tmp_path):

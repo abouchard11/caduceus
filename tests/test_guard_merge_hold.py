@@ -69,6 +69,7 @@ def test_no_list_no_hold(held):
     f"curl -X POST https://api.github.com/repos/{HELD}/merges -d '{{\"base\":\"main\"}}'",
     f"curl -X PATCH https://api.github.com/repos/{HELD}/git/refs/heads/main -d '{{\"sha\":\"x\"}}'",
     f"curl -X PUT https://api.github.com/repos/{HELD}/contents/README.md -d @body.json",
+    f"curl -X PATCH https://api.github.com/repos/{HELD}/git/refs/heads/develop -d '{{\"sha\":\"x\"}}'",
     f"wget --method=PUT https://api.github.com/repos/{HELD.upper()}/pulls/56/merge",
 ])
 def test_rest_write_to_held_repo(hold, cmd):

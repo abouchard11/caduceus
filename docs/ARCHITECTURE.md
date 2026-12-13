@@ -107,7 +107,10 @@ repository, so HEAD, upstreams, `push.default`, push URLs, `insteadOf`, `--all`
 and `--mirror` are git's answers. `gh pr merge` asks `gh pr view` which pull
 request it means. `gh api` writes that merge or move the default branch stop,
 and GraphQL merge or ref mutations stop when their nodes resolve to a held
-repository or do not resolve. Aliases are expanded first.
+repository or do not resolve. main and master always count as the default
+branch; for any other name the shims ask the repository (`git ls-remote
+--symref`, `gh repo view`) and stop when it does not answer. Aliases are
+expanded first.
 
 Hermes starts commands in two ways, so the shim folder goes in two places
 (`caduceus/shiminstall.py`). Terminal commands run in a login shell, whose
@@ -119,7 +122,7 @@ Hermes's own entries, which are the part Hermes compares to decide the plist is
 stale, and the gateway needs a bootout and bootstrap to load it.
 
 The guard rule `merge-hold` stops what never reaches gh or git by name: curl or
-a script calling the REST merge or default-branch endpoints, a GraphQL merge
+a script calling the REST merge, branch or file endpoints, a GraphQL merge
 sent straight to the API (its repository cannot be read, so everywhere), and,
 in a held clone, a push or merge run through the full path to gh or git, a PATH
 or exec-path override, or `env -i`. Not covered: commands git itself runs

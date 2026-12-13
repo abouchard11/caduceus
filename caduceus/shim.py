@@ -16,17 +16,18 @@ How a command is judged, with the arguments exactly as the shell passed them:
 - git push. If no held repository appears in the arguments or in the clone's remote
   config, it runs. Otherwise git works out what the push would do: the same push with
   --dry-run --porcelain. If any ref it would create, update or delete is main, master
-  or a remote's HEAD branch in a held repository, the push is stopped. HEAD, upstreams,
-  push.default, pushurl, insteadOf, --all and --mirror are therefore git's answers. A
-  dry run that fails stops the push. git send-pack and http-push with a held repository
+  or the branch the held remote's HEAD names (git ls-remote --symref), the push is
+  stopped. HEAD, upstreams, push.default, pushurl, insteadOf, --all and --mirror are
+  therefore git's answers. A dry run that fails stops the push. git send-pack and http-push with a held repository
   in sight are stopped.
 - gh pr merge. If a held repository is in sight (the arguments, GH_REPO, the clone's
   remotes), gh is asked which pull request it means: `gh pr view` with the same
   selector and --repo. A held one is stopped, and so is one gh cannot resolve. --help
   and --disable-auto run.
 - gh api. A write to a REST endpoint that merges or moves the default branch of a held
-  repository is stopped: PUT pulls/N/merge, POST merges, a write to git/refs/heads/main,
-  and PUT or DELETE contents/ without another branch. gh fills in {owner}/{repo}. A
+  repository is stopped: PUT pulls/N/merge, POST merges, a write to
+  git/refs/heads/ or PUT or DELETE contents/ on main, master or the default branch gh
+  repo view names. gh fills in {owner}/{repo}. A
   GraphQL mutation that merges, enables auto-merge, queues, or writes a commit or ref
   is stopped when a node or repository it names is held, or when gh cannot say.
 - git and gh aliases are expanded first.
@@ -265,19 +266,29 @@ def _judge_push(real: str, pre: List[str], rest: List[str], cwd: str, env: Dict[
     except subprocess.TimeoutExpired:
         return BLOCK, mergehold.reason("caduceus could not check this push (git push "
                                        "--dry-run timed out)", _held_name(" ".join(rest), held))
-    defaults = _default_refs(real, pre, cwd, qenv)
-    slug: Optional[str] = None
+    named = {f"refs/heads/{b}" for b in mergehold.DEFAULT_BRANCHES}
+    heads: Dict[str, Optional[str]] = {}
+    url, slug = "", None
     seen = 0
     for line in res.stdout.splitlines():
         if line.startswith("To "):
-            slug = mergehold.slug_of(line[3:])
+            url = line[3:].strip()
+            slug = mergehold.slug_of(url)
             continue
         parts = line.split("\t")
         if len(parts) < 2 or len(parts[0]) != 1 or ":" not in parts[1]:
             continue
         seen += 1
         flag, dst = parts[0], parts[1].rsplit(":", 1)[1]
-        if flag != "=" and dst in defaults and mergehold.is_held(slug, held):
+        if flag == "=" or not dst.startswith("refs/heads/") or not mergehold.is_held(slug, held):
+            continue
+        if dst not in named and url not in heads:
+            ok, heads[url] = _remote_head(real, pre, url, cwd, qenv)
+            if not ok:
+                return BLOCK, mergehold.reason(
+                    f"caduceus could not tell whether {dst} is the default branch (git ls-remote "
+                    "failed)", slug or "this repository")
+        if dst in named or dst == heads.get(url):
             verb = "delete" if flag == "-" else "update"
             return BLOCK, mergehold.reason(f"this push would {verb} {dst}", slug or "this repository")
     if res.returncode != 0 and not seen:
@@ -287,17 +298,17 @@ def _judge_push(real: str, pre: List[str], rest: List[str], cwd: str, env: Dict[
     return ALLOW, ""
 
 
-def _default_refs(real: str, pre: List[str], cwd: str, env: Dict[str, str]) -> Set[str]:
-    refs = {f"refs/heads/{b}" for b in mergehold.DEFAULT_BRANCHES}
+def _remote_head(real: str, pre: List[str], url: str, cwd: str,
+                 env: Dict[str, str]) -> Tuple[bool, Optional[str]]:
+    """(asked, the ref the remote's HEAD names, or None when it has no default branch yet)."""
     try:
-        res = _run([real, *pre, "for-each-ref", "--format=%(symref)", "refs/remotes/"], cwd, env, 10)
+        res = _run([real, *pre, "ls-remote", "--symref", url, "HEAD"], cwd, env, 30)
     except (OSError, subprocess.SubprocessError):
-        return refs
-    for line in res.stdout.splitlines():
-        parts = line.strip().split("/", 3)  # refs/remotes/<remote>/<branch>
-        if len(parts) == 4 and parts[0] == "refs" and parts[1] == "remotes":
-            refs.add(f"refs/heads/{parts[3]}")
-    return refs
+        return False, None
+    if res.returncode != 0:
+        return False, None
+    m = re.search(r"^ref: (\S+)\tHEAD$", res.stdout, re.M)
+    return True, m.group(1) if m else None
 
 
 # ---------------------------------------------------------------------- gh
@@ -429,7 +440,7 @@ def _judge_api(real: str, tokens: List[str], cwd: str, env: Dict[str, str], held
     m = _REST_REPO.match(path)
     if not m:
         return ALLOW, ""
-    what = _rest_write(m["rest"], method, fields, inputs, cwd)
+    what, branch = _rest_write(m["rest"], method, fields, inputs, cwd)
     if what is None:
         return ALLOW, ""
     owner, repo = m["owner"], m["repo"]
@@ -449,21 +460,38 @@ def _judge_api(real: str, tokens: List[str], cwd: str, env: Dict[str, str], held
         owner = o if owner == "{owner}" else owner
         repo = r if repo == "{repo}" else repo
     slug = f"{owner}/{repo}".lower()
-    if mergehold.is_held(slug, held):
-        return BLOCK, mergehold.reason(f"this API call would {what}", slug)
-    return ALLOW, ""
+    if not mergehold.is_held(slug, held):
+        return ALLOW, ""
+    if branch is not None and branch not in mergehold.DEFAULT_BRANCHES:
+        default = _default_branch(real, slug, cwd, env)
+        if default is None:
+            return BLOCK, mergehold.reason(f"caduceus could not tell whether {branch} is the "
+                                           "default branch (gh repo view failed)", slug)
+        if branch != default:
+            return ALLOW, ""
+    return BLOCK, mergehold.reason(f"this API call would {what}", slug)
 
 
-def _rest_write(rest: str, method: str, fields, inputs, cwd: str) -> Optional[str]:
+def _default_branch(real: str, slug: str, cwd: str, env: Dict[str, str]) -> Optional[str]:
+    try:
+        res = _run([real, "repo", "view", slug, "--json", "defaultBranchRef", "--jq",
+                    ".defaultBranchRef.name"], cwd, _quiet_env(env), 30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (res.stdout.strip() or None) if res.returncode == 0 else None
+
+
+def _rest_write(rest: str, method: str, fields, inputs,
+                cwd: str) -> Tuple[Optional[str], Optional[str]]:
+    """(what the call would do, the branch it names). No branch: it stops whatever the branch."""
     rest = rest.rstrip("/")
-    defaults = mergehold.DEFAULT_BRANCHES
     if re.fullmatch(r"pulls/\d+/merge", rest) and method == "PUT":
-        return "merge a pull request"
+        return "merge a pull request", None
     if rest == "merges" and method == "POST":
-        return "merge a branch"
+        return "merge a branch", None
     m = re.fullmatch(r"git/refs/heads/(.+)", rest)
-    if m and m.group(1) in defaults:
-        return f"move or delete {m.group(1)}"
+    if m:
+        return f"move or delete {m.group(1)}", m.group(1)
     if rest.startswith("contents/") and method in ("PUT", "DELETE"):
         branch = next((v for k, v in fields if k == "branch"), None)
         for value in inputs:
@@ -476,9 +504,8 @@ def _rest_write(rest: str, method: str, fields, inputs, cwd: str) -> Optional[st
                 branch = data["branch"]
             elif data is None:
                 branch = None  # an unreadable body may name any branch
-        if branch is None or branch in defaults:
-            return "commit to the default branch"
-    return None
+        return "commit to the default branch", branch
+    return None, None
 
 
 def _judge_graphql(real: str, inputs, vals, cwd: str, env: Dict[str, str],

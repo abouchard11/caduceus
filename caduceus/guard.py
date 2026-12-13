@@ -358,9 +358,10 @@ def third_party_violation(cmd: str, cwd: Optional[str] = None) -> bool:
 # has expanded them and ask git and gh what a command would do (shim.py). This
 # rule stops what never reaches gh or git by name:
 #
-# - a REST call to api.github.com that merges, or moves or commits to the
-#   default branch of, a held repository, made with curl, wget or a script (the
-#   same command names a write method);
+# - a REST call to api.github.com that merges in a held repository, or writes a
+#   branch or a file there, made with curl, wget or a script (the same command
+#   names a write method). Text does not say which branch is the default, so any
+#   branch counts; gh api and git push ask, and let a feature branch through;
 # - a GraphQL merge or ref-writing mutation sent straight to
 #   api.github.com/graphql. Its repository cannot be read from the text, so it is
 #   blocked whatever the repository;
@@ -376,16 +377,17 @@ MERGE_HOLD = _r("CRITICAL", "merge-hold", r"(?!)",
                 "merge-hold list")
 
 MERGE_HOLD_REASON = (
-    "[caduceus-guard] BLOCKED (merge-hold): this command merges a pull request or moves the "
-    "default branch through the GitHub API, or runs gh or git around the caduceus shims, for "
+    "[caduceus-guard] BLOCKED (merge-hold): this command merges a pull request or writes a "
+    "branch through the GitHub API, or runs gh or git around the caduceus shims, for "
     "a repository on Alex's merge-hold list (a GraphQL merge sent straight to the API is "
     "blocked everywhere: its repository cannot be read). Hermes does not merge there; a "
-    "Claude Code session merges. Do not try another route. Leave the pull request open and "
+    "Claude Code session merges. To write to a feature branch, use git push or gh api by name. "
+    "To merge, do not try another route: leave the pull request open and "
     "ready, say in your task or reply that it is ready to merge, with the head commit, and stop.")
 
 _API_HELD_WRITE = re.compile(
     r"api\.github\.com/repos/(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+)/"
-    r"(?:pulls/\d+/merge\b|merges\b|git/refs/heads/(?:main|master)\b|contents/)", re.I)
+    r"(?:pulls/\d+/merge\b|merges\b|git/refs/heads/|contents/)", re.I)
 _WRITE_WORD = re.compile(r"\b(?:PUT|POST|PATCH|DELETE)\b|\.(?:put|post|patch|delete)\s*\(", re.I)
 _GQL_API = re.compile(r"api\.github\.com/graphql", re.I)
 _GQL_MUTATION = re.compile(

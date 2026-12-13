@@ -10,7 +10,7 @@
     (code_execution). `cad shim status` and `cad doctor` check each place.
   - The shims judge the real arguments. A push in a clone of a held repository is checked by
     git itself (`git push --dry-run --porcelain`, same arguments): it stops when a ref it would
-    change is main, master or a remote's HEAD branch. `gh pr merge` asks `gh pr view` which pull
+    change is main, master or the branch the held remote's HEAD names. `gh pr merge` asks `gh pr view` which pull
     request it means. `gh api` REST merges and default-branch writes, and GraphQL merge or ref
     mutations whose nodes resolve to a held repository (or do not resolve), stop. git and gh
     aliases are expanded first. Anything else runs the real binary straight away; git skips
