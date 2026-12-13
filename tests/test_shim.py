@@ -414,7 +414,7 @@ def test_broken_python_stops_only_the_checked_commands(hold, held, env, tmp_path
 ENTRY = "/home/x/.caduceus/hermes-path.sh"
 DEFAULTS = list(shiminstall.HERMES_DEFAULT_INIT)
 
-SIREN_LIKE = textwrap.dedent("""\
+PROFILE_LIKE = textwrap.dedent("""\
     model: x
     terminal:
       backend: local
@@ -427,7 +427,7 @@ SIREN_LIKE = textwrap.dedent("""\
 
 
 def test_init_files_added_to_terminal_block():
-    out = shiminstall.ensure_init_files(SIREN_LIKE, ENTRY)
+    out = shiminstall.ensure_init_files(PROFILE_LIKE, ENTRY)
     assert shiminstall.read_init_files(out) == DEFAULTS + [ENTRY]
     assert "  backend: local" in out and "# a comment between blocks" in out
     assert out.index("shell_init_files") < out.index("browser:")
@@ -511,9 +511,9 @@ def test_plist_path_never_after_a_hermes_dir_with_git(tmp_path):
 
 def test_install_then_status(hold, tmp_path):
     hh = config.hermes_home()
-    (hh / "config.yaml").write_text(SIREN_LIKE)
-    (hh / "profiles" / "siren").mkdir(parents=True)
-    (hh / "profiles" / "siren" / "config.yaml").write_text("terminal:\n  backend: local\n")
+    (hh / "config.yaml").write_text(PROFILE_LIKE)
+    (hh / "profiles" / "alpha").mkdir(parents=True)
+    (hh / "profiles" / "alpha" / "config.yaml").write_text("terminal:\n  backend: local\n")
     plist = tmp_path / "gw.plist"
     plist.write_text(PLIST.format(path=f"{hh}/tools/node/bin:/opt/homebrew/bin:/usr/bin"))
     assert not all(ok for ok, _ in shiminstall.status(plist=plist))
@@ -526,9 +526,9 @@ def test_install_then_status(hold, tmp_path):
 
 def test_install_without_write_changes_nothing(tmp_path):
     hh = config.hermes_home()
-    (hh / "config.yaml").write_text(SIREN_LIKE)
+    (hh / "config.yaml").write_text(PROFILE_LIKE)
     assert shiminstall.install(write=False, py=sys.executable, plist=tmp_path / "none.plist")
-    assert (hh / "config.yaml").read_text() == SIREN_LIKE
+    assert (hh / "config.yaml").read_text() == PROFILE_LIKE
     assert not shiminstall.shim_dir().exists()
 
 
