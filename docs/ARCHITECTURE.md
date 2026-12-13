@@ -90,25 +90,49 @@ the same name, because pushing to that fork is how an upstream pull request
 changes. Reading is never blocked. Not covered: `gh api graphql` mutations, SSH
 host aliases, a browser.
 
-A second rule is not a pattern either. **Merge hold** (CRITICAL, added
-2026-12-12 on the operator's word): in a repository listed in
-`$CADUCEUS_HOME/merge-hold.txt`, one `owner/repo` per line, a seat cannot merge
-a pull request or push to `main` or `master`. That covers `gh pr merge` (with
-`--auto` too), REST merges through `gh api`, curl or a script, and GraphQL merge,
-auto-merge and merge-queue mutations, which are blocked in every repository
-because a node id does not say which repository it belongs to. A push counts when
-its refspec, a matching or wildcard refspec, `--all`, or the clone's own config
-(`remote.<r>.push`, the branch's upstream) would update the default branch; a dry
-run passes. The target is found the same way as above, except that a literal REST
-endpoint wins over `GH_REPO`, plus a held repository written anywhere in a
-script's argv. Opening, editing, commenting on and marking a pull request ready
-all pass. The list lives on the machine, not in this package; no file means no
-hold, and a file that cannot be read holds every repository. Not covered: a
-script that builds the merge URL on one line and sends it on another, a GraphQL
-query read from a file, and a browser.
+**Merge hold** (added 2026-12-12 on the operator's word): in a repository listed
+in `$CADUCEUS_HOME/merge-hold.txt`, one `owner/repo` per line, Hermes cannot
+merge a pull request or push to `main` or `master`; a Claude Code session
+merges there. The list lives on the machine, not in this package; no file means
+no hold, and a file that cannot be read holds every repository.
+
+Reading a shell line to guess what it will do did not converge (five review
+rounds, each finding new forms), so the main check sits where the arguments are
+real: `gh` and `git` shims (`caduceus/shim.py`) that `cad shim install` puts
+first on Hermes's PATH. A shim runs the real binary at once unless the command
+might merge or push; then it asks git or gh. A push in a clone of a held
+repository runs as `git push --dry-run --porcelain` with the same arguments,
+and stops when a ref git would change is the default branch of a held
+repository, so HEAD, upstreams, `push.default`, push URLs, `insteadOf`, `--all`
+and `--mirror` are git's answers. `gh pr merge` asks `gh pr view` which pull
+request it means. `gh api` writes that merge or move the default branch stop,
+and GraphQL merge or ref mutations stop when their nodes resolve to a held
+repository or do not resolve. main and master always count as the default
+branch; for any other name the shims ask the repository (`git ls-remote
+--symref`, `gh repo view`) and stop when it does not answer. Aliases are
+expanded first.
+
+Hermes starts commands in two ways, so the shim folder goes in two places
+(`caduceus/shiminstall.py`). Terminal commands run in a login shell, whose
+profile rebuilds PATH (macOS `path_helper` puts `/usr/bin` first), so each
+Hermes config gets `$CADUCEUS_HOME/hermes-path.sh` last in
+`terminal.shell_init_files`, after Hermes's own defaults. code_execution
+inherits the gateway's PATH from its launchd plist; the folder goes right after
+Hermes's own entries, which are the part Hermes compares to decide the plist is
+stale, and the gateway needs a bootout and bootstrap to load it.
+
+The guard rule `merge-hold` stops what never reaches gh or git by name: curl or
+a script calling the REST merge, branch or file endpoints, a GraphQL merge
+sent straight to the API (its repository cannot be read, so everywhere), and,
+in a held clone, a push or merge run through the full path to gh or git, a PATH
+or exec-path override, or `env -i`. Not covered: commands git itself runs
+(hooks, `!` aliases, `submodule foreach`, `rebase --exec`), which find git's own
+copy in its exec path; code_execution in a session whose PATH does not come
+from the gateway (desktop or CLI); a browser; an agent editing the list. Like
+the third-party rule, this stops an agent that means well.
 
 The operator's own profile runs no destructive-command guard, by his choice
-(`seatsetup.install_guard_hook`). It runs these two repository rules alone:
+(`seatsetup.install_guard_hook`). It runs the two repository rules alone:
 `cad guard hook --only third-party`.
 
 ## Transports
