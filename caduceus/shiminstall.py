@@ -363,8 +363,15 @@ def status(py: Optional[str] = None, plist: Optional[Path] = None) -> List[Tuple
         text = path.read_text()
         m = re.search(r"^py=(.*)$", text, re.M)
         pyp = shlex.split(m.group(1))[0] if m else ""
-        ok = os.access(path, os.X_OK) and os.access(pyp, os.X_OK)
-        rows.append((ok, f"{path}" + ("" if ok else f" broken (python {pyp or '?'} missing or not executable)")))
+        m = re.search(r"^src=(.*)$", text, re.M)
+        srcp = shlex.split(m.group(1))[0] if m else ""
+        if not (os.access(path, os.X_OK) and os.access(pyp, os.X_OK)):
+            rows.append((False, f"{path} broken: python {pyp or '?'} missing or not executable"))
+        elif not (Path(srcp) / "caduceus" / "shim.py").is_file():
+            rows.append((False, f"{path} broken: no caduceus/shim.py under {srcp or '?'}; every "
+                                f"{name} command it checks fails until cad shim install --write runs again"))
+        else:
+            rows.append((True, f"{path} (caduceus from {srcp})"))
     ini = init_file()
     rows.append((ini.exists(), f"{ini}" + ("" if ini.exists() else " missing")))
     for cfg in hermes_configs():

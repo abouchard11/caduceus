@@ -538,3 +538,15 @@ def test_init_script_puts_shims_first(tmp_path):
     script.write_text(shiminstall.init_script(sdir))
     out = run("sh", "-c", f'PATH="/usr/bin:{sdir}:/bin"; . "{script}"; echo "$PATH"').stdout.strip()
     assert out == f"{sdir}:/usr/bin:/bin"
+
+
+def test_status_notices_a_missing_source(hold, tmp_path):
+    plist = tmp_path / "none.plist"
+    gone = tmp_path / "gone"
+    shiminstall.install(write=True, py=sys.executable, plist=plist)
+    text = (shiminstall.shim_dir() / "gh").read_text()
+    (shiminstall.shim_dir() / "gh").write_text(
+        text.replace(f"src={shiminstall.source_root()}", f"src={gone}"))
+    rows = dict((line.split()[0], ok) for ok, line in shiminstall.status(plist=plist))
+    assert rows[str(shiminstall.shim_dir() / "git")] is True
+    assert rows[str(shiminstall.shim_dir() / "gh")] is False

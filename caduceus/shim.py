@@ -420,7 +420,7 @@ def _judge_api(real: str, tokens: List[str], cwd: str, env: Dict[str, str], held
     method = (vals["--method"][-1].upper() if vals.get("--method")
               else "POST" if fields or inputs else "GET")
     if endpoint.strip("/") == "graphql":
-        return _judge_graphql(real, fields, inputs, vals, cwd, env, held)
+        return _judge_graphql(real, inputs, vals, cwd, env, held)
     if method in ("GET", "HEAD"):
         return ALLOW, ""
     path = re.sub(r"^https?://[^/]+/", "", endpoint).lstrip("/").split("?", 1)[0]
@@ -481,7 +481,7 @@ def _rest_write(rest: str, method: str, fields, inputs, cwd: str) -> Optional[st
     return None
 
 
-def _judge_graphql(real: str, fields, inputs, vals, cwd: str, env: Dict[str, str],
+def _judge_graphql(real: str, inputs, vals, cwd: str, env: Dict[str, str],
                    held) -> Verdict:
     texts: List[str] = []
     for flag in ("--raw-field", "--field"):
