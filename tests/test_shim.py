@@ -357,6 +357,30 @@ def test_api_placeholders_are_filled_by_gh(hold, env, tmp_path):
     assert gh_verdict(args, tmp_path, env, FAKE_GH_DEFAULT=FREE) == A
 
 
+@pytest.mark.parametrize("args", [
+    ["api", "-X=PUT", f"repos/{HELD}/pulls/56/merge"],
+    ["api", "-iX=PUT", f"repos/{HELD}/pulls/56/merge"],
+    ["api", "-X=PUT", f"repos/{HELD}/contents/a.md", "-f=branch=main", "-f=content=eA=="],
+])
+def test_api_short_flags_with_an_equals_sign(hold, env, tmp_path, args):
+    """gh reads -X=PUT as PUT."""
+    assert gh_verdict(args, tmp_path, env) == B
+
+
+@pytest.mark.parametrize("flag", [[f"--repo={HELD}"], ["--repo", HELD], [f"-R={HELD}"],
+                                  [f"-R{HELD}"], ["-sR", HELD]])
+def test_repo_flag_wins_over_the_clone_it_runs_in(hold, env, tmp_path, flag):
+    """From a clone of another repository, the named one is what gh would merge in."""
+    work = make_clone(tmp_path, env, FREE, "free-app")
+    assert parsed_repo(flag) == HELD
+    assert gh_verdict(["pr", "merge", "56", *flag], work, env) == B
+    assert gh_verdict(["pr", "merge", *flag, "56"], work, env) == B
+
+
+def parsed_repo(flag):
+    return shim._parse_flags(["56", *flag], shim._MERGE_FLAGS)[1]["--repo"][-1]
+
+
 def test_api_colon_placeholders_are_filled_too(hold, env, tmp_path):
     """gh still accepts the older :owner/:repo form."""
     args = ["api", "-X", "PUT", "repos/:owner/:repo/pulls/56/merge"]

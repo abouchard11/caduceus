@@ -167,6 +167,8 @@ def _parse_flags(tokens: Sequence[str], spec) -> Tuple[List[str], Dict[str, List
                 flag = "-" + ch
                 if flag in by_short:
                     value = t[j + 1:]
+                    if len(value) > 1 and value[0] == "=":  # gh reads -X=PUT as -X PUT
+                        value = value[1:]
                     if not value:
                         value = tokens[i] if i < len(tokens) else ""
                         i += 1
