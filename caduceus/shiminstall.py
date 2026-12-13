@@ -23,6 +23,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import sys
 import time
 from pathlib import Path
@@ -299,10 +300,16 @@ def _backup(path: Path) -> Path:
 
 
 def _write(path: Path, text: str, mode: Optional[int] = None) -> None:
+    """Replace `path` in one step. Without `mode` it keeps the permissions it has: a Hermes
+    config can hold API keys, so it must not come back readable by others."""
+    path = path.resolve()  # a symlinked config stays a symlink
+    if mode is None:
+        mode = stat.S_IMODE(path.stat().st_mode)
     tmp = path.with_name(path.name + ".tmp-caduceus")
-    tmp.write_text(text)
-    if mode is not None:
-        os.chmod(tmp, mode)
+    tmp.unlink(missing_ok=True)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
     os.replace(tmp, path)
 
 

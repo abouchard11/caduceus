@@ -623,6 +623,41 @@ def test_install_then_status(hold, tmp_path):
     assert list(hh.glob("config.yaml.bak.caduceus-*")) and list(tmp_path.glob("gw.plist.bak.caduceus-*"))
 
 
+def test_install_keeps_permissions_and_links(tmp_path):
+    hh = config.hermes_home()
+    cfg, plist = hh / "config.yaml", tmp_path / "gw.plist"
+    real = tmp_path / "dotfiles.yaml"
+    real.write_text(PROFILE_LIKE)
+    (hh / "profiles" / "alpha").mkdir(parents=True)
+    linked = hh / "profiles" / "alpha" / "config.yaml"
+    linked.symlink_to(real)
+    cfg.write_text(PROFILE_LIKE)
+    plist.write_text(PLIST.format(path=f"{hh}/tools/node/bin:/opt/homebrew/bin:/usr/bin"))
+    for f, mode in ((cfg, 0o600), (real, 0o600), (plist, 0o640)):
+        f.chmod(mode)
+    old = os.umask(0o022)
+    try:
+        shiminstall.install(write=True, py=sys.executable, plist=plist)
+    finally:
+        os.umask(old)
+    assert cfg.read_text() != PROFILE_LIKE and real.read_text() != PROFILE_LIKE
+    assert [f.stat().st_mode & 0o777 for f in (cfg, real, plist)] == [0o600, 0o600, 0o640]
+    assert linked.is_symlink()
+
+
+def test_write_is_never_readable_by_others_on_the_way(tmp_path, monkeypatch):
+    target, seen = tmp_path / "config.yaml", []
+    target.write_text("old")
+    target.chmod(0o600)
+    real = os.replace
+    monkeypatch.setattr(os, "replace",
+                        lambda a, b: (seen.append(os.stat(a).st_mode & 0o777), real(a, b)))
+    (tmp_path / "config.yaml.tmp-caduceus").write_text("left by a crash")  # 0644
+    shiminstall._write(target, "new")
+    assert seen == [0o600] and target.read_text() == "new"
+    assert [f.name for f in tmp_path.glob("config.yaml*")] == ["config.yaml"]
+
+
 def test_install_without_write_changes_nothing(tmp_path):
     hh = config.hermes_home()
     (hh / "config.yaml").write_text(PROFILE_LIKE)
