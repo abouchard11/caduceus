@@ -462,6 +462,24 @@ def cmd_guard_hook(args):
     raise SystemExit(guard.hook_main(only=args.only))
 
 
+def cmd_shim_install(args):
+    from . import shiminstall
+    lines = shiminstall.install(write=args.write)
+    if not lines:
+        _print("merge-hold shims already in place")
+        return
+    _print("\n".join(("" if args.write else "would ") + line for line in lines))
+    if not args.write:
+        _print("run again with --write to make these changes")
+
+
+def cmd_shim_status(args):
+    from . import shiminstall
+    rows = shiminstall.status()
+    _print("\n".join(("ok   " if ok else "MISS ") + line for ok, line in rows))
+    raise SystemExit(0 if all(ok for ok, _ in rows) else 1)
+
+
 def cmd_seats_status(args):
     from .hermes import ApiTransport
     api = ApiTransport()
@@ -1128,6 +1146,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--only", choices=["third-party"], default=None,
                    help="apply just this rule (the operator's own profile)")
     s.set_defaults(fn=cmd_guard_hook)
+
+    sh = sub.add_parser("shim", help="merge-hold gh/git shims on Hermes's PATH")
+    shsub = sh.add_subparsers(dest="shcmd", required=True)
+    s = shsub.add_parser("install", help="write the shims and put them first on Hermes's PATH")
+    s.add_argument("--write", action="store_true", help="make the changes (default: list them)")
+    s.set_defaults(fn=cmd_shim_install)
+    s = shsub.add_parser("status", help="check every place the shims must be")
+    s.set_defaults(fn=cmd_shim_status)
 
     se = sub.add_parser("seats", help="seat gateway management")
     ssub = se.add_subparsers(dest="scmd", required=True)
