@@ -189,6 +189,8 @@ def checks() -> List[Tuple[str, str, str]]:
                 "guard rules", f"{len(g.RULES)} rules loaded, rm -rf / -> "
                 f"{sample.severity if sample else 'MISSED'}"))
 
+    out.append(_merge_hold_row())
+
     # cron
     cron_jobs = config.hermes_home() / "cron" / "jobs.json"
     if cron_jobs.exists():
@@ -365,6 +367,21 @@ def _scheduler_path_row() -> Optional[Tuple[str, str, str]]:
             f"{who} would not find hermes: it is at {here}, and {want} is not on "
             f"the PATH a scheduler provides ({os.pathsep.join(SCHEDULER_PATH)}); "
             f"{want} would need to be on the job's PATH")
+
+
+def _merge_hold_row() -> Tuple[str, str, str]:
+    from . import mergehold, shiminstall
+    if not mergehold.holds():
+        return (OK, "merge hold", "no merge-hold list: nothing held")
+    try:
+        rows = shiminstall.status()
+    except Exception as e:  # never a doctor crash
+        return (WARN, "merge hold", f"status failed: {e}")
+    missing = [line for ok, line in rows if not ok]
+    if missing:
+        return (WARN, "merge hold", f"{missing[0]} ({len(missing)} problem(s): cad shim status)")
+    configs = sum(1 for _, line in rows if "config.yaml" in line)
+    return (OK, "merge hold", f"shims first for {configs} Hermes config(s) and the gateway")
 
 
 def _profile_row() -> Tuple[str, str, str]:
