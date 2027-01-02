@@ -100,6 +100,7 @@ belongs to and how well a skill fits a seat (`caduceus/jev.py`). Before changing
 a question or a threshold, start here:
 
 - **Worked examples:** [a fork of TypeSafe's cookbooks](https://github.com/abouchard11/typesafe-public-examples). Closest to this project: [suggesting a skill from the Hermes catalog](https://github.com/abouchard11/typesafe-public-examples/tree/main/cookbooks/skill_suggestion) and [classifying with confidence](https://github.com/abouchard11/typesafe-public-examples/tree/main/cookbooks/classification_using_confidence).
+- **Our notes:** [jev-notes](https://github.com/abouchard11/jev-notes), our own reading notes on Jev: versions and limits, how to write questions and set cut-offs, what each cookbook measured, and what is changing soon (read 2027-01-02; private repository). A map, not a substitute for the live docs.
 - **Guides:** [introduction](https://docs.typesafe.ai/introduction), [how to build](https://docs.typesafe.ai/concepts/how-to-build-with-system-one), [patterns](https://docs.typesafe.ai/patterns), [known weak spots](https://docs.typesafe.ai/model-jaggedness) and [model versions](https://docs.typesafe.ai/models).
 - **For agents:** TypeSafe's [skill](https://github.com/typesafe-ai/skills) and the [index of every docs page](https://docs.typesafe.ai/llms.txt).
 - **Ideas:** [Idea Fuel](https://typesafe.ai/idea-fuel), things other people built with Jev.
